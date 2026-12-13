@@ -11,17 +11,25 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from types import MappingProxyType
-from typing import Optional, Protocol, Tuple, Union, runtime_checkable
+from typing import Optional, Protocol, Tuple, TypeAlias, TypeGuard, Union, runtime_checkable
 
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.tensor import Tensor
 from ml_switcheroo_ir.types import DType as IrDType
-from typing_extensions import TypeAlias, TypeGuard
 from zero_jax import lax
 from zero_jax import nn as jnn
 from zero_jax import numpy as jnp
+from zero_jax._types import ArrayProtocol as JaxArrayProtocol
 from zero_jax.nn import initializers as jnn_initializers
 from zero_jax.numpy.lax_numpy import ndarray as JaxArray
+
+from zero_flax._errors import (
+    ActivationResolutionDomainFault,
+    BatchExtractionDomainFault,
+    DTypeResolutionDomainFault,
+    raise_flax_domain_error,
+    to_flax_exception,
+)
 
 Scalar: TypeAlias = Union[int, float, bool, complex]
 NestedScalarSequence: TypeAlias = Sequence[Union[Scalar, "NestedScalarSequence"]]
@@ -73,8 +81,8 @@ class ArrayProtocol(Protocol):
         """
 
 
-Array: TypeAlias = Union[JaxArray, Tensor, ArrayProtocol]
-ArrayLike: TypeAlias = Union[Array, Scalar, NestedScalarSequence]
+Array: TypeAlias = Union[JaxArray, Tensor, ArrayProtocol, JaxArrayProtocol]
+ArrayLike: TypeAlias = Union[Array, Scalar, NestedScalarSequence, None]
 
 
 class Dtype:
@@ -746,7 +754,12 @@ def sanitize_dtype_str(dtype: Optional[DType], default: str = "float32") -> str:
     if isinstance(dtype, Dtype):
         if dtype.name in VALID_DTYPE_STRINGS:
             return dtype.name
-        raise ValueError(f"Unsupported Dtype name: {dtype.name!r}")
+        raise_flax_domain_error(
+            DTypeResolutionDomainFault(
+                raw_dtype=dtype.name,
+                detail=f"Unsupported Dtype name: {dtype.name!r}",
+            )
+        )
     if isinstance(dtype, (IrDType, CompilerDType)):
         return str(dtype.value).lower()
     if dtype is bool:
@@ -759,7 +772,12 @@ def sanitize_dtype_str(dtype: Optional[DType], default: str = "float32") -> str:
         cleaned_str = dtype.lower().removeprefix("dtype.")
         if cleaned_str in VALID_DTYPE_STRINGS:
             return cleaned_str
-    raise ValueError(f"Unsupported dtype string: {dtype!r}")
+    raise to_flax_exception(
+        DTypeResolutionDomainFault(
+            raw_dtype=repr(dtype),
+            detail=f"Unsupported dtype string: {dtype!r}",
+        )
+    )
 
 
 def ensure_array(value: ArrayLike, dtype: Optional[DType] = None) -> JaxArray:
@@ -772,9 +790,17 @@ def ensure_array(value: ArrayLike, dtype: Optional[DType] = None) -> JaxArray:
     Returns:
         Converted ``JaxArray``.
     """
+    if value is None:
+        clean_none_dt = sanitize_dtype_str(dtype)
+        none_res: JaxArray = jnp.asarray(0.0, dtype=clean_none_dt)
+        return none_res
     if isinstance(value, JaxArray) and dtype is None:
         return value
-    if isinstance(value, ArrayProtocol) and not isinstance(value, JaxArray) and 0 in value.shape:
+    if (
+        isinstance(value, (ArrayProtocol, JaxArrayProtocol))
+        and not isinstance(value, JaxArray)
+        and 0 in value.shape
+    ):
         clean_zero_dt = sanitize_dtype_str(dtype)
         zero_res: JaxArray = jnp.zeros(tuple(int(d) for d in value.shape), dtype=clean_zero_dt)
         return zero_res
@@ -1097,7 +1123,7 @@ def resolve_activation(fn: ActivationFn) -> Callable[[ArrayLike], JaxArray]:
         return lambda x: ensure_array(jnn.log_sigmoid(ensure_array(x)))
     if lower == "relu6":
         return lambda x: ensure_array(jnn.relu6(ensure_array(x)))
-    raise ValueError(f"Unsupported activation function name: {fn!r}")
+    raise to_flax_exception(ActivationResolutionDomainFault(activation_name=fn))
 
 
 def sigmoid_fn(x: ArrayLike) -> JaxArray:
@@ -1237,10 +1263,51 @@ class GrainBatchAdapter:
         """
         payload = batch.data if isinstance(batch, GrainRecordProtocol) else batch
         if not isinstance(payload, Mapping):
-            raise KeyError("GrainBatchAdapter.to_feature_target_pair requires a mapping batch.")
+            raise_flax_domain_error(
+                BatchExtractionDomainFault(
+                    expected_keys=(self.feature_key, self.target_key),
+                    detail="GrainBatchAdapter.to_feature_target_pair requires a mapping batch.",
+                )
+            )
+        if self.feature_key not in payload or self.target_key not in payload:
+            raise_flax_domain_error(
+                BatchExtractionDomainFault(
+                    expected_keys=(self.feature_key, self.target_key),
+                    detail=(
+                        f"Mapping batch missing required keys "
+                        f"({self.feature_key!r}, {self.target_key!r})."
+                    ),
+                )
+            )
         x_arr = ensure_array(payload[self.feature_key], dtype=self.dtype)
         y_arr = ensure_array(payload[self.target_key], dtype=self.dtype)
         return x_arr, y_arr
+
+    def iter_feature_target_batches(
+        self,
+        records: Sequence[Mapping[str, ArrayLike]],
+        batch_size: int = 1,
+    ) -> list[Tuple[JaxArray, JaxArray]]:
+        """Stream ``records`` through ``zero_grain.MapDataset`` and extract ``(x, y)`` ``JaxArray`` pairs.
+
+        Args:
+            records: Sequence of mapping records containing ``self.feature_key`` and ``self.target_key``.
+            batch_size: Positive batch size passed to ``zero_grain.MapDataset.batch``.
+
+        Returns:
+            List of ``(x_batch, y_batch)`` ``JaxArray`` tuples produced by ``zero_grain``.
+        """
+        import zero_grain as grain
+
+        if not records:
+            return []
+        array_records: list[dict[str, JaxArray]] = [
+            {str(k): ensure_array(v, dtype=self.dtype) for k, v in rec.items()} for rec in records
+        ]
+        ds: grain.MapDataset[BatchInput] = grain.MapDataset.source(array_records).batch(
+            batch_size=max(1, int(batch_size))
+        )
+        return [self.to_feature_target_pair(raw_batch) for raw_batch in ds]
 
     def to_array_dict(
         self,

@@ -14,6 +14,7 @@ from typing import Generic, Optional, Tuple, TypeVar, Union, overload
 
 from zero_jax import tree_util as jax_tree_util
 
+from zero_flax._errors import StateKeyDomainFault, raise_flax_domain_error
 from zero_flax.nnx.filterlib import FilterLiteral
 from zero_flax.nnx.state import State, StateEntry, _state_to_chex_pytree
 from zero_flax.nnx.state import merge as state_merge
@@ -23,6 +24,21 @@ from zero_flax.types import MetadataValue
 M = TypeVar("M", bound="Module")
 ChildT = TypeVar("ChildT", bound="Module")
 VarT = TypeVar("VarT", bound=AnyVariable)
+
+
+def _module_type_label(instance: Module) -> str:
+    """Return the unqualified class name of ``instance`` without accessing ``.__name__``.
+
+    Args:
+        instance: Target ``Module`` instance.
+
+    Returns:
+        Unqualified class name string (e.g., ``"Linear"``).
+    """
+    raw = str(type(instance))
+    quoted = raw.split("'")
+    qual = quoted[1] if len(quoted) >= 2 else raw
+    return qual.rsplit(".", 1)[-1]
 
 
 def _filter_state_to_keys(reference: State, subset: State) -> State:
@@ -213,7 +229,14 @@ class Module:
         for key, val in combined.items():
             if isinstance(val, State):
                 if key not in self._children:
-                    raise KeyError(f"Unknown child module key {key!r} in State update.")
+                    raise_flax_domain_error(
+                        StateKeyDomainFault(
+                            key=key,
+                            container_name=_module_type_label(self),
+                            reason="unknown_child",
+                            detail=f"Unknown child module key {key!r} in State update.",
+                        )
+                    )
                 self._children[key].update(val)
             elif isinstance(val, Variable):
                 if key in self._variables:
@@ -222,8 +245,14 @@ class Module:
                 elif self._allows_dynamic_variables:
                     self._variables[key] = val.copy()
                 else:
-                    raise KeyError(
-                        f"Unknown variable key {key!r} in State update for {type(self).__name__}."
+                    lbl = _module_type_label(self)
+                    raise_flax_domain_error(
+                        StateKeyDomainFault(
+                            key=key,
+                            container_name=lbl,
+                            reason="unknown_variable",
+                            detail=f"Unknown variable key {key!r} in State update for {lbl}.",
+                        )
                     )
             else:
                 if key in self._variables:
@@ -232,12 +261,24 @@ class Module:
                     if isinstance(val, (str, int, float, bool, tuple)) or val is None:
                         self._static_config[key] = val
                     else:
-                        raise KeyError(
-                            f"Unsupported static config value for key {key!r} in {type(self).__name__}."
+                        lbl = _module_type_label(self)
+                        raise_flax_domain_error(
+                            StateKeyDomainFault(
+                                key=key,
+                                container_name=lbl,
+                                reason="unsupported_static_value",
+                                detail=f"Unsupported static config value for key {key!r} in {lbl}.",
+                            )
                         )
                 else:
-                    raise KeyError(
-                        f"Unknown state key {key!r} in State update for {type(self).__name__}."
+                    lbl = _module_type_label(self)
+                    raise_flax_domain_error(
+                        StateKeyDomainFault(
+                            key=key,
+                            container_name=lbl,
+                            reason="unknown_state_key",
+                            detail=f"Unknown state key {key!r} in State update for {lbl}.",
+                        )
                     )
         self._on_state_updated()
 
@@ -355,6 +396,23 @@ def split(
 def split(
     module: M,
     f1: FilterLiteral,
+    /,
+) -> Tuple[GraphDef[M], State, State]:
+    """Split ``module`` with one filter into ``(GraphDef, matched_state, rest_state)``.
+
+    Args:
+        module: The ``Module`` instance to split.
+        f1: Variable filter predicate.
+
+    Returns:
+        Tuple ``(graphdef, matched_state, rest_state)``.
+    """
+
+
+@overload
+def split(
+    module: M,
+    f1: FilterLiteral,
     f2: FilterLiteral,
     /,
 ) -> Tuple[GraphDef[M], State, State, State]:
@@ -391,6 +449,7 @@ def split(
     *filters: FilterLiteral,
 ) -> Union[
     Tuple[GraphDef[M], State],
+    Tuple[GraphDef[M], State, State],
     Tuple[GraphDef[M], State, State, State],
     Tuple[Union[GraphDef[M], State], ...],
 ]:
@@ -562,7 +621,7 @@ def iter_graph(
             yield prefix + (var_name,), var_obj
         for child_name, child_mod in node._children.items():
             yield from iter_graph(child_mod, prefix + (child_name,), seen)
-    elif isinstance(node, State):
+    else:
         for key, val in node.items():
             if isinstance(val, State):
                 yield from iter_graph(val, prefix + (key,), seen)

@@ -9,14 +9,11 @@ without duplicate stub classes or `object` annotations.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Tuple, TypeVar, Union
+from typing import Tuple, TypeAlias, TypeVar, Union
 
-from typing_extensions import TypeAlias
+from zero_chex.types import PyTree as ChexPyTree
 from zero_jax import tree_util as jax_tree_util
 from zero_jax._types import ArrayLikeSpec as JaxArrayLikeSpec
-
-if TYPE_CHECKING:
-    from zero_chex.types import PyTree as ChexPyTree
 
 from zero_flax.nnx import (
     RNN,
@@ -239,40 +236,6 @@ class FrozenDict(Mapping[str, FrozenEntry]):
         """
         return f"FrozenDict({self._data!r})"
 
-    def chex_mappable_fields(self) -> tuple[str, ...]:
-        """Return the sorted tuple of keys in this ``FrozenDict`` for ``zero_chex`` and ``zero_optax``.
-
-        Returns:
-            Sorted tuple of dictionary keys.
-        """
-        return tuple(sorted(self._data.keys()))
-
-    def chex_field_values(self) -> tuple[FrozenEntry, ...]:
-        """Return the tuple of values corresponding to sorted keys for ``zero_chex`` and ``zero_optax``.
-
-        Returns:
-            Tuple of ``FrozenEntry`` values in sorted key order.
-        """
-        return tuple(self._data[k] for k in sorted(self._data.keys()))
-
-    if TYPE_CHECKING:
-
-        def __chex_mappable_fields__(self) -> tuple[str, ...]:
-            """Return the sorted tuple of keys in this ``FrozenDict`` for static protocol checks.
-
-            Returns:
-                Sorted tuple of dictionary keys.
-            """
-            return tuple(sorted(self._data.keys()))
-
-        def __chex_field_values__(self) -> tuple[FrozenEntry, ...]:
-            """Return the tuple of values corresponding to sorted keys for static protocol checks.
-
-            Returns:
-                Tuple of ``FrozenEntry`` values in sorted key order.
-            """
-            return tuple(self._data[k] for k in sorted(self._data.keys()))
-
     def tree_flatten_with_keys(
         self,
     ) -> tuple[list[tuple[jax_tree_util.DictKey, FrozenEntry]], tuple[str, ...]]:
@@ -309,7 +272,7 @@ class FrozenDict(Mapping[str, FrozenEntry]):
             Reconstructed ``FrozenDict`` instance.
         """
         keys = tuple(str(k) for k in aux) if isinstance(aux, (tuple, list)) else ()
-        return cls({k: _coerce_frozendict_child(v) for k, v in zip(keys, children)})
+        return cls({k: _coerce_frozendict_child(v) for k, v in zip(keys, children, strict=False)})
 
 
 def _coerce_frozendict_child(val: Union[JaxArrayLikeSpec, ChexPyTree, FrozenEntry]) -> FrozenEntry:

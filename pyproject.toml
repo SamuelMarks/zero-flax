@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zero-flax"
-version = "0.8.5"
+version = "0.9.0"
 description = "Zero-dependency pure Python implementation of the Flax NNX neural network library."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "Apache-2.0 OR MIT" }
 authors = [
     { name = "Samuel Marks", email = "samuelmarks@gmail.com" },
@@ -19,12 +19,12 @@ classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
 ]
 dynamic = ["dependencies", "optional-dependencies"]
 
@@ -45,26 +45,25 @@ files = ["requirements.txt"]
 test = ["requirements-test.txt"]
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py310"
 line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "ANN", "D", "RET"]
-ignore = ["E501", "UP006", "UP007", "UP035", "UP045", "ANN401", "D418"]
+ignore = ["E501", "UP006", "UP007", "UP035", "UP045", "D418"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
 [tool.pytest.ini_options]
 pythonpath = [
+    ".",
     "src",
     "../zero-chex/src",
     "../zero-grain/src",
     "../zero-optax/src",
     "../zero-orbax/src",
     "../zero-jax/src",
-    "../ml-switcheroo-ir/src",
-    "../ml-switcheroo-compiler/src",
 ]
 addopts = "--cov=src/zero_flax --cov=scripts --cov-branch --cov-report=term-missing --cov-fail-under=100"
 
@@ -77,8 +76,8 @@ fail_under = 100
 show_missing = true
 exclude_lines = [
     'if __name__ == .__main__.:',
-    'if TYPE_CHECKING:',
-    '\.\.\.',
+    '@abstractmethod',
+    '^\s*\.\.\.\s*$',
 ]
 
 [tool.interrogate]
@@ -88,7 +87,10 @@ ignore-magic = false
 ignore-module = false
 ignore-private = false
 ignore-semiprivate = false
+ignore-nested-functions = false
+ignore-nested-classes = false
 ignore-property-decorators = false
+ignore-overloaded-functions = true
 fail-under = 100
 verbose = 2
 exclude = ["build", "dist", ".git", ".venv"]
@@ -101,10 +103,9 @@ mypy_path = [
     "../zero-grain/src",
     "../zero-optax/src",
     "../zero-orbax/src",
-    "../ml-switcheroo-ir/src",
-    "../ml-switcheroo-compiler/src",
 ]
 files = ["src", "scripts", "tests"]
+plugins = ["pydantic.mypy"]
 strict = true
 ignore_missing_imports = true
 disallow_any_explicit = true
@@ -117,20 +118,40 @@ disallow_untyped_decorators = true
 no_implicit_optional = true
 warn_redundant_casts = true
 warn_unused_ignores = true
+warn_no_return = true
 warn_return_any = true
+warn_unused_configs = true
 warn_unreachable = true
 strict_equality = true
 
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+[[tool.mypy.overrides]]
+module = ["tests", "tests.*"]
+disallow_untyped_decorators = false
+
 [[tool.mypy.overrides]]
 module = [
-    "cdd.*",
+    "ml_switcheroo_ir",
     "ml_switcheroo_ir.*",
+    "ml_switcheroo_compiler",
     "ml_switcheroo_compiler.*",
+    "ml_ecosystem_snapshots.*",
+    "zero_jax",
     "zero_jax.*",
+    "zero_chex",
     "zero_chex.*",
+    "zero_grain",
     "zero_grain.*",
+    "zero_optax",
     "zero_optax.*",
+    "zero_orbax",
     "zero_orbax.*",
 ]
 follow_imports = "silent"
 ignore_missing_imports = true
+disallow_any_explicit = false
+disallow_any_decorated = false

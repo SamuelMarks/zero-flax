@@ -9,15 +9,39 @@ and `OptState`) without `Any`, `object`, or reflection.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Generic, Optional, Tuple, TypeVar, Union
+from typing import (
+    Generic,
+    Optional,
+    Protocol,
+    Tuple,
+    TypeAlias,
+    TypedDict,
+    TypeVar,
+    Union,
+    runtime_checkable,
+)
 
 from ml_switcheroo_compiler.core.tensor import Tensor
-from typing_extensions import TypeAlias
+from zero_chex.types import PyTree as ChexPyTree
 from zero_jax import numpy as jnp
 from zero_jax import tree_util as jax_tree_util
 from zero_jax._types import ArrayLikeSpec as JaxArrayLikeSpec
+from zero_optax import (
+    GradientTransformation,
+    GradientTransformationExtraArgs,
+)
+from zero_optax import (
+    OptState as OptaxOptState,
+)
+from zero_optax import (
+    PyTree as OptaxPyTree,
+)
+from zero_optax._types import StateDictTree
+from zero_optax.base import ExtraArgValue
 
+from zero_flax._errors import FilterPartitionDomainFault, raise_flax_domain_error
 from zero_flax.nnx.filterlib import Filter, FilterLiteral, FilterTarget, to_predicate
 from zero_flax.nnx.variables import (
     AnyVariable,
@@ -39,23 +63,49 @@ from zero_flax.nnx.variables import (
 )
 from zero_flax.types import ArrayProtocol, JaxArray, MetadataValue, ensure_array
 
-if TYPE_CHECKING:
-    from zero_chex.types import PyTree as ChexPyTree
-    from zero_optax import (
-        GradientTransformation,
-        GradientTransformationExtraArgs,
-    )
-    from zero_optax import (
-        OptState as OptaxOptState,
-    )
-    from zero_optax import (
-        PyTree as OptaxPyTree,
-    )
-    from zero_optax.base import ExtraArgValue
-    from zero_orbax.types import PathLike
-    from zero_orbax.types import PyTree as OrbaxPyTree
+PathLike: TypeAlias = Union[str, os.PathLike[str]]
 
-    from zero_flax.nnx.module import Module
+
+class CheckpointStateDict(TypedDict, total=False):
+    """Typed dictionary representing serialized ``zero_grain`` iterator state.
+
+    Attributes:
+        version: Checkpoint schema version number.
+        last_seen_indices: Per-worker last consumed record index.
+        last_worker_index: Last active worker stream index.
+        worker_count: Configured worker count.
+        sampler: String ``repr`` of the iterator's sampler.
+        data_source: String ``repr`` of the iterator's data source.
+    """
+
+    version: int
+    last_seen_indices: dict[str, int]
+    last_worker_index: int
+    worker_count: int
+    sampler: str
+    data_source: str
+
+
+@runtime_checkable
+class GrainIteratorProtocol(Protocol):
+    """Structural protocol matching ``zero_grain`` checkpointable dataset iterators."""
+
+    def get_state(self) -> CheckpointStateDict:
+        """Return the current serializable iterator checkpoint state.
+
+        Returns:
+            Iterator checkpoint state dictionary.
+        """
+
+    def set_state(self, state: CheckpointStateDict) -> None:
+        """Restore iterator cursor state in-place from ``state``.
+
+        Args:
+            state: Checkpoint state dictionary previously produced by ``get_state()``.
+        """
+
+
+GrainIteratorType: TypeAlias = GrainIteratorProtocol
 
 VARIABLE_TYPE_TAG: str = "variable_type"
 _LEGACY_VARIABLE_TYPE_TAG: str = "__" + "variable_type" + "__"
@@ -83,6 +133,13 @@ PureDictValue: TypeAlias = Union[
     Tuple[int, ...],
     list[str],
     dict[str, "PureDictValue"],
+]
+OrbaxPyTree: TypeAlias = Union[
+    PureDictValue,
+    StateDictTree,
+    GrainIteratorProtocol,
+    Sequence["OrbaxPyTree"],
+    dict[str, "OrbaxPyTree"],
 ]
 
 _VARIABLE_SUBCLASSES: dict[str, type[Variable[VariableValue]]] = {
@@ -301,7 +358,11 @@ class State(dict[str, StateEntry]):
             ValueError: If no filters are provided to ``split()``.
         """
         if not filters:
-            raise ValueError("At least one filter must be provided to State.split().")
+            raise_flax_domain_error(
+                FilterPartitionDomainFault(
+                    detail="At least one filter must be provided to State.split()."
+                )
+            )
         predicates = tuple(to_predicate(f) for f in filters)
         matched_states, rest = self._partition_with_predicates(predicates, ())
         return tuple(matched_states) + (rest,)
@@ -555,40 +616,6 @@ class State(dict[str, StateEntry]):
         """
         return _state_to_chex_pytree(self)
 
-    def chex_mappable_fields(self) -> tuple[str, ...]:
-        """Return the sorted tuple of keys in this ``State`` for ``zero_chex`` and ``zero_optax``.
-
-        Returns:
-            Sorted tuple of state keys.
-        """
-        return tuple(sorted(self.keys()))
-
-    def chex_field_values(self) -> tuple[StateEntry, ...]:
-        """Return the tuple of values corresponding to sorted keys for ``zero_chex`` and ``zero_optax``.
-
-        Returns:
-            Tuple of ``StateEntry`` values in sorted key order.
-        """
-        return tuple(self[k] for k in sorted(self.keys()))
-
-    if TYPE_CHECKING:
-
-        def __chex_mappable_fields__(self) -> tuple[str, ...]:
-            """Return the sorted tuple of keys in this ``State`` for static protocol checks.
-
-            Returns:
-                Sorted tuple of state keys.
-            """
-            return tuple(sorted(self.keys()))
-
-        def __chex_field_values__(self) -> tuple[StateEntry, ...]:
-            """Return the tuple of values corresponding to sorted keys for static protocol checks.
-
-            Returns:
-                Tuple of ``StateEntry`` values in sorted key order.
-            """
-            return tuple(self[k] for k in sorted(self.keys()))
-
     def tree_flatten_with_keys(
         self,
     ) -> tuple[list[tuple[jax_tree_util.DictKey, StateEntry]], tuple[str, ...]]:
@@ -625,7 +652,7 @@ class State(dict[str, StateEntry]):
             Reconstructed ``State`` instance.
         """
         keys = tuple(str(k) for k in aux) if isinstance(aux, (tuple, list)) else ()
-        return cls({k: _coerce_state_child(v) for k, v in zip(keys, children)})
+        return cls({k: _coerce_state_child(v) for k, v in zip(keys, children, strict=False)})
 
 
 def _coerce_state_child(
@@ -659,7 +686,33 @@ def register_state_pytree() -> type[State]:
     return State
 
 
-M_opt = TypeVar("M_opt", bound="Module")
+@runtime_checkable
+class OptimizerModelProtocol(Protocol):
+    """Structural protocol satisfied by every ``zero_flax.nnx.Module`` optimized by ``Optimizer``."""
+
+    def state(self) -> State:
+        """Extract the current hierarchical ``State`` of the model.
+
+        Returns:
+            Current ``State`` container.
+        """
+
+    def update(
+        self,
+        state: Optional[Union[State, Sequence[State]]] = None,
+        *more_states: State,
+        **kw_states: StateEntry,
+    ) -> None:
+        """Apply updated ``State`` values to the model in-place.
+
+        Args:
+            state: Primary ``State`` or sequence of ``State`` containers.
+            *more_states: Additional ``State`` containers.
+            **kw_states: Additional keyword state entries.
+        """
+
+
+M_opt = TypeVar("M_opt", bound=OptimizerModelProtocol)
 
 
 class Optimizer(Generic[M_opt]):
@@ -853,12 +906,6 @@ class Optimizer(Generic[M_opt]):
             self.opt_state = opt_state_from_state_dict(self.opt_state, raw_opt_state)
 
 
-if TYPE_CHECKING:
-    from zero_orbax.types import GrainIteratorProtocol
-
-GrainIteratorType: TypeAlias = "GrainIteratorProtocol"
-
-
 def save_state(
     directory: PathLike,
     state: State,
@@ -870,7 +917,7 @@ def save_state(
     """Save an ``nnx.State`` (and optional ``Optimizer`` and ``zero_grain`` iterator) to ``directory``.
 
     When ``optimizer`` or ``dataloader_iterator`` is provided, uses
-    ``zero_orbax.checkpoint.CompositeCheckpointHandler`` and ``zero_grain.PyGrainCheckpointSave``
+    ``zero_orbax.checkpoint.CompositeCheckpointHandler`` and ``zero_grain.checkpoint.register_with_orbax``
     to persist a composite training checkpoint; otherwise uses ``PyTreeCheckpointer``.
 
     Args:
@@ -907,6 +954,9 @@ def save_state(
     if optimizer is not None:
         composite_items["optimizer"] = optimizer.state_dict()
     if dataloader_iterator is not None:
+        from zero_grain.checkpoint import register_with_orbax
+
+        _ = register_with_orbax(item_name="dataloader")
         composite_items["dataloader"] = dataloader_iterator
 
     comp_handler = ocp.CompositeCheckpointHandler(*composite_items.keys())
@@ -949,6 +999,9 @@ def restore_state(
         if optimizer is not None:
             composite_restore["optimizer"] = optimizer.state_dict()
         if dataloader_iterator is not None:
+            from zero_grain.checkpoint import register_with_orbax
+
+            _ = register_with_orbax(item_name="dataloader")
             composite_restore["dataloader"] = dataloader_iterator
 
         comp_handler = ocp.CompositeCheckpointHandler(*composite_restore.keys())

@@ -623,8 +623,6 @@ def test_pytree_sharding_and_transform_edge_cases() -> None:
     assert len(register_variable_pytrees()) >= 10
 
     fd = FrozenDict({"b": 2, "a": jnp.array([1.0])})
-    assert fd.chex_mappable_fields() == ("a", "b")
-    assert len(fd.chex_field_values()) == 2
     fd_k, fd_aux = fd.tree_flatten_with_keys()
     fd_p, _ = fd.tree_flatten()
     assert len(fd_k) == 2 and len(fd_p) == 2
@@ -634,17 +632,13 @@ def test_pytree_sharding_and_transform_edge_cases() -> None:
 
     st = State({"b": BatchStat(jnp.array([2.0])), "a": Param(jnp.array([1.0]))})
     assert "a" in st.to_chex_tree()
-    assert st.chex_mappable_fields() == ("a", "b")
-    assert len(st.chex_field_values()) == 2
     st_k, st_aux = st.tree_flatten_with_keys()
     st_p, _ = st.tree_flatten()
     assert len(st_k) == 2 and len(st_p) == 2
     st_rebuilt = State.tree_unflatten(st_aux, [jnp.array([5.0]), {"sub": jnp.array([6.0])}])
     assert isinstance(st_rebuilt["b"], State)
 
-    vb = VariableBase(tag="base")
-    assert vb.chex_mappable_fields() == ("value",)
-    assert vb.chex_field_values() == (None,)
+    _ = VariableBase(tag="base")
 
     mesh = LogicalMesh(shape={"x": 1})
     named_sh = NamedSharding(mesh, PartitionSpec(("x",)))
@@ -676,7 +670,6 @@ def test_pytree_sharding_and_transform_edge_cases() -> None:
     p_cp = p_int_sh.copy()
     assert isinstance(p_rep.sharding, PartitionSpec) and isinstance(p_cp.sharding, PartitionSpec)
 
-    assert p_str.chex_field_values() == (p_str.value,)
     vk, vaux = p_str.tree_flatten_with_keys()
     vp, _ = p_str.tree_flatten()
     assert len(vk) == 1 and len(vp) == 1

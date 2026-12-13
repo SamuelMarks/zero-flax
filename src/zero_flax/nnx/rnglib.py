@@ -13,6 +13,7 @@ from typing import Optional, Union
 from zero_jax import numpy as jnp
 from zero_jax import random as jrandom
 
+from zero_flax._errors import RngStreamLookupDomainFault, to_flax_exception
 from zero_flax.nnx.module import Module
 from zero_flax.nnx.variables import Rng, RngCount, RngKey, RngState
 from zero_flax.types import JaxArray, PRNGKeyLike, ensure_array
@@ -247,7 +248,12 @@ class Rngs(Module):
             return self._streams[name]
         if "default" in self._streams:
             return self._streams["default"]
-        raise KeyError(f"No RNG stream named {name!r} and no 'default' stream configured in Rngs.")
+        raise to_flax_exception(
+            RngStreamLookupDomainFault(
+                stream_name=name,
+                detail=f"No RNG stream named {name!r} and no 'default' stream configured in Rngs.",
+            )
+        )
 
     def __getitem__(self, name: str) -> RngStream:
         """Retrieve an ``RngStream`` by ``name`` (falling back to ``"default"``).

@@ -12,6 +12,8 @@ from typing import Optional, Tuple, Union
 from zero_jax import numpy as jnp
 from zero_jax import random as jrandom
 
+from zero_flax._errors import raise_flax_boundary
+from zero_flax._identifiers import validate_unit_dropout_rate
 from zero_flax.nnx.module import Module
 from zero_flax.nnx.rnglib import Rngs, RngStream, resolve_rng_key
 from zero_flax.types import ArrayLike, JaxArray, ensure_array
@@ -56,9 +58,7 @@ class Dropout(Module):
             ValueError: If ``rate`` is outside the interval ``[0.0, 1.0]``.
         """
         super().__init__()
-        self.rate = float(rate)
-        if self.rate < 0.0 or self.rate > 1.0:
-            raise ValueError(f"Dropout rate must be in [0.0, 1.0], got {self.rate}.")
+        self.rate = float(raise_flax_boundary(validate_unit_dropout_rate(rate)))
         self.broadcast_dims = tuple(int(d) for d in broadcast_dims)
         self.deterministic = deterministic
         self.rng_collection = rng_collection

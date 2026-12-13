@@ -14,6 +14,12 @@ from typing import Optional, Tuple, Union
 from zero_jax import lax
 from zero_jax import numpy as jnp
 
+from zero_flax._errors import (
+    EinsumEquationDomainFault,
+    HyperparameterDomainFault,
+    ShapeDimensionDomainFault,
+    raise_flax_domain_error,
+)
 from zero_flax.nnx.module import Module
 from zero_flax.nnx.rnglib import Rngs, RngStream, resolve_rng_key
 from zero_flax.nnx.variables import LoRAParam, Param, Variable
@@ -74,7 +80,12 @@ def _normalize_einsum_equation(einsum_str: str) -> str:
     if "->" in cleaned:
         return cleaned
     if "," not in cleaned:
-        raise ValueError(f"Invalid einsum equation {einsum_str!r}: missing ',' between operands.")
+        raise_flax_domain_error(
+            EinsumEquationDomainFault(
+                equation=einsum_str,
+                detail=f"Invalid einsum equation {einsum_str!r}: missing ',' between operands.",
+            )
+        )
     operands = cleaned.split(",")
     has_ellipsis = any("..." in op for op in operands)
     stripped_operands = "".join(op.replace("...", "") for op in operands)
@@ -202,9 +213,16 @@ class Linear(Module):
         """
         x = ensure_array(inputs)
         if x.ndim == 0 or x.shape[-1] != self.in_features:
-            raise ValueError(
-                f"Linear input last dimension ({x.shape[-1] if x.ndim > 0 else 'scalar'}) "
-                f"does not match in_features ({self.in_features})."
+            raise_flax_domain_error(
+                ShapeDimensionDomainFault(
+                    operation="Linear",
+                    expected=f"(..., {self.in_features})",
+                    actual_shape=x.shape,
+                    detail=(
+                        f"Linear input last dimension ({x.shape[-1] if x.ndim > 0 else 'scalar'}) "
+                        f"does not match in_features ({self.in_features})."
+                    ),
+                )
             )
         _assert_axis_dimension(x, -1, self.in_features)
         k = ensure_array(self.kernel.value, dtype=self.dtype)
@@ -396,9 +414,17 @@ class LinearGeneral(Module):
         else:
             self.axis = tuple(int(a) for a in axis)
         if len(self.axis) != len(self.in_features):
-            raise ValueError(
-                f"LinearGeneral axis length ({len(self.axis)}) must match "
-                f"in_features length ({len(self.in_features)})."
+            raise_flax_domain_error(
+                HyperparameterDomainFault(
+                    layer_name="LinearGeneral",
+                    param_name="axis",
+                    actual_repr=repr(self.axis),
+                    constraint=f"len == {len(self.in_features)}",
+                    detail=(
+                        f"LinearGeneral axis length ({len(self.axis)}) must match "
+                        f"in_features length ({len(self.in_features)})."
+                    ),
+                )
             )
         if batch_axis is None:
             self.batch_axis = {}
@@ -471,7 +497,7 @@ class LinearGeneral(Module):
         rhs_batch_axes = tuple(range(len(self.batch_axis)))
         if len(rhs_batch_axes) > 0:
             expanded_k = k
-            for lhs_ax, rhs_ax in zip(lhs_batch_axes, rhs_batch_axes):
+            for lhs_ax, rhs_ax in zip(lhs_batch_axes, rhs_batch_axes, strict=False):
                 if expanded_k.shape[rhs_ax] == 1 and x.shape[lhs_ax] > 1:
                     expanded_k = jnp.concatenate(
                         [expanded_k for _ in range(x.shape[lhs_ax])], axis=rhs_ax
@@ -480,11 +506,19 @@ class LinearGeneral(Module):
         kernel_contract_axes = tuple(
             range(len(rhs_batch_axes), len(rhs_batch_axes) + len(self.in_features))
         )
-        for ax, expected_dim in zip(norm_axes, self.in_features):
+        for ax, expected_dim in zip(norm_axes, self.in_features, strict=False):
             if ax < 0 or ax >= ndim or x.shape[ax] != expected_dim:
-                raise ValueError(
-                    f"LinearGeneral input dimension at axis {ax} ({x.shape[ax] if 0 <= ax < ndim else 'out of bounds'}) "
-                    f"does not match expected in_features {expected_dim}."
+                raise_flax_domain_error(
+                    ShapeDimensionDomainFault(
+                        operation="LinearGeneral",
+                        expected=f"axis {ax} == {expected_dim}",
+                        actual_shape=x.shape,
+                        detail=(
+                            f"LinearGeneral input dimension at axis {ax} "
+                            f"({x.shape[ax] if 0 <= ax < ndim else 'out of bounds'}) "
+                            f"does not match expected in_features {expected_dim}."
+                        ),
+                    )
                 )
             _assert_axis_dimension(x, ax, expected_dim)
 
@@ -755,9 +789,16 @@ class LoRA(Module):
         """
         arr = ensure_array(x)
         if arr.ndim == 0 or arr.shape[-1] != self.in_features:
-            raise ValueError(
-                f"LoRA input last dimension ({arr.shape[-1] if arr.ndim > 0 else 'scalar'}) "
-                f"does not match in_features ({self.in_features})."
+            raise_flax_domain_error(
+                ShapeDimensionDomainFault(
+                    operation="LoRA",
+                    expected=f"(..., {self.in_features})",
+                    actual_shape=arr.shape,
+                    detail=(
+                        f"LoRA input last dimension ({arr.shape[-1] if arr.ndim > 0 else 'scalar'}) "
+                        f"does not match in_features ({self.in_features})."
+                    ),
+                )
             )
         _assert_axis_dimension(arr, -1, self.in_features)
         a_val = ensure_array(self.lora_a.value)

@@ -10,20 +10,17 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Generic, Optional, TypeVar, Union
+from typing import ClassVar, Generic, Optional, TypeAlias, TypeVar, Union
 
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
 from ml_switcheroo_ir import PartitionSpec
-from typing_extensions import TypeAlias
+from zero_chex.types import PyTree as ChexPyTree
 from zero_jax import numpy as jnp
 from zero_jax import tree_util as jax_tree_util
 from zero_jax._types import ArrayLikeSpec as JaxArrayLikeSpec
 from zero_jax.sharding import NamedSharding, Sharding, SingleDeviceSharding
 
 from zero_flax.types import ArrayLike, JaxArray, MetadataValue
-
-if TYPE_CHECKING:
-    from zero_chex.types import PyTree as ChexPyTree
 
 VariableValue: TypeAlias = Union[JaxArray, ArrayLike, int, float, bool, str, None]
 ShardingSpec: TypeAlias = Union[NamedSharding, PartitionSpec, Sharding, MetadataValue]
@@ -104,9 +101,11 @@ class VariableBase:
     """Invariant-free base class for all NNX Variable containers.
 
     Attributes:
+        _var_type_name: Canonical variable class label string.
         metadata: Dictionary of static metadata key-value pairs associated with the variable.
     """
 
+    _var_type_name: ClassVar[str] = "VariableBase"
     metadata: dict[str, MetadataValue]
 
     def __init__(self, **metadata: MetadataValue) -> None:
@@ -116,40 +115,6 @@ class VariableBase:
             **metadata: Arbitrary metadata key-value pairs attached to this variable.
         """
         self.metadata = copy.deepcopy(dict(metadata))
-
-    def chex_mappable_fields(self) -> tuple[str, ...]:
-        """Return the ordered tuple of mappable field names for ``zero_chex`` and ``zero_optax``.
-
-        Returns:
-            Single-element tuple ``("value",)``.
-        """
-        return ("value",)
-
-    def chex_field_values(self) -> tuple[VariableValue, ...]:
-        """Return the ordered tuple of mappable field values for ``zero_chex`` and ``zero_optax``.
-
-        Returns:
-            Single-element tuple containing ``None`` on base instances or ``(self.value,)`` on subclasses.
-        """
-        return (None,)
-
-    if TYPE_CHECKING:
-
-        def __chex_mappable_fields__(self) -> tuple[str, ...]:
-            """Return the ordered tuple of mappable field names for static protocol checks.
-
-            Returns:
-                Single-element tuple ``("value",)``.
-            """
-            return ("value",)
-
-        def __chex_field_values__(self) -> tuple[VariableValue, ...]:
-            """Return the ordered tuple of mappable field values for static protocol checks.
-
-            Returns:
-                Single-element tuple containing the variable value.
-            """
-            return (None,)
 
     def has_metadata(self, key: str) -> bool:
         """Check whether ``key`` exists in ``self.metadata``.
@@ -179,11 +144,13 @@ class Variable(VariableBase, Generic[V]):
     """Base class representing a stateful variable container in the NNX framework.
 
     Attributes:
+        _var_type_name: Canonical variable class label string.
         value: The underlying array or scalar value stored in the variable.
         metadata: Dictionary of static metadata key-value pairs associated with the variable.
         _active_sharding: Optional ``NamedSharding``, ``PartitionSpec``, or ``Sharding`` object.
     """
 
+    _var_type_name: ClassVar[str] = "Variable"
     value: V
     _active_sharding: Optional[Union[NamedSharding, PartitionSpec, Sharding]]
 
@@ -216,14 +183,6 @@ class Variable(VariableBase, Generic[V]):
             resolved_pspec = _resolve_partition_spec(sh_meta)
             if resolved_pspec is not None:
                 self._active_sharding = resolved_pspec
-
-    def chex_field_values(self) -> tuple[VariableValue, ...]:
-        """Return the single-element tuple ``(self.value,)`` for PyTree traversal.
-
-        Returns:
-            Tuple ``(self.value,)``.
-        """
-        return (self.value,)
 
     def tree_flatten_with_keys(
         self,
@@ -381,7 +340,7 @@ class Variable(VariableBase, Generic[V]):
         Returns:
             Class name string (e.g., ``"Param"``, ``"BatchStat"``, ``"OptState"``).
         """
-        return type(self).__name__
+        return self._var_type_name
 
     def same_value_and_metadata(self, other: VariableBase) -> bool:
         """Check whether ``other`` has the exact same runtime class, value, and metadata.
@@ -404,7 +363,7 @@ class Variable(VariableBase, Generic[V]):
         Returns:
             Formatted string ``"<ClassName>(<value>)"``.
         """
-        return f"{type(self).__name__}({self.value})"
+        return f"{self._var_type_name}({self.value})"
 
 
 class Param(Variable[V]):
@@ -415,6 +374,8 @@ class Param(Variable[V]):
         metadata: Parameter metadata dictionary.
     """
 
+    _var_type_name: ClassVar[str] = "Param"
+
 
 class BatchStat(Variable[V]):
     """Variable subclass representing a non-trainable batch normalization statistic.
@@ -423,6 +384,8 @@ class BatchStat(Variable[V]):
         value: Running statistic array or scalar value.
         metadata: Batch statistic metadata dictionary.
     """
+
+    _var_type_name: ClassVar[str] = "BatchStat"
 
 
 class Cache(Variable[V]):
@@ -433,6 +396,8 @@ class Cache(Variable[V]):
         metadata: Cache metadata dictionary.
     """
 
+    _var_type_name: ClassVar[str] = "Cache"
+
 
 class Intermediate(Variable[V]):
     """Variable subclass representing an intermediate activation value recorded during execution.
@@ -441,6 +406,8 @@ class Intermediate(Variable[V]):
         value: Intermediate activation tensor or scalar value.
         metadata: Intermediate metadata dictionary.
     """
+
+    _var_type_name: ClassVar[str] = "Intermediate"
 
 
 class Rng(Variable[V]):
@@ -451,6 +418,8 @@ class Rng(Variable[V]):
         metadata: RNG metadata dictionary.
     """
 
+    _var_type_name: ClassVar[str] = "Rng"
+
 
 class RngState(Rng[V]):
     """Variable subclass representing a stateful PRNG value.
@@ -460,6 +429,8 @@ class RngState(Rng[V]):
         metadata: RNG state metadata dictionary.
     """
 
+    _var_type_name: ClassVar[str] = "RngState"
+
 
 class RngCount(Rng[int]):
     """Rng subclass storing the monotonic integer counter of an RNG stream.
@@ -468,6 +439,8 @@ class RngCount(Rng[int]):
         value: Integer step count of the RNG stream.
         metadata: RNG counter metadata dictionary.
     """
+
+    _var_type_name: ClassVar[str] = "RngCount"
 
     def __init__(self, value: Union[int, ArrayLike] = 0, **metadata: MetadataValue) -> None:
         """Initialize an RngCount counter variable.
@@ -490,6 +463,8 @@ class RngKey(Rng[JaxArray]):
         metadata: Key metadata dictionary.
     """
 
+    _var_type_name: ClassVar[str] = "RngKey"
+
 
 class LoRAParam(Param[V]):
     """Param subclass representing a Low-Rank Adaptation (LoRA) trainable parameter.
@@ -498,6 +473,8 @@ class LoRAParam(Param[V]):
         value: LoRA projection matrix tensor.
         metadata: LoRA parameter metadata dictionary.
     """
+
+    _var_type_name: ClassVar[str] = "LoRAParam"
 
 
 class OptVariable(Variable[V]):
@@ -508,6 +485,8 @@ class OptVariable(Variable[V]):
         metadata: Optimizer variable metadata dictionary.
     """
 
+    _var_type_name: ClassVar[str] = "OptVariable"
+
 
 class OptState(OptVariable[V]):
     """Variable subclass representing optimizer step and moment state in ``nnx.Optimizer``.
@@ -516,6 +495,8 @@ class OptState(OptVariable[V]):
         value: Optimizer state tensor or step counter.
         metadata: Optimizer state metadata dictionary.
     """
+
+    _var_type_name: ClassVar[str] = "OptState"
 
 
 AnyVariable: TypeAlias = Union[
@@ -600,7 +581,7 @@ def _instantiate_variable_subclass(
     if var_cls is RngKey:
         key_arr = leaf_val if isinstance(leaf_val, JaxArray) else jnp.asarray(0)
         return RngKey(key_arr, **meta)
-    target_cls = _VARIABLE_CLASS_MAP.get(var_cls.__name__, Variable)
+    target_cls = _VARIABLE_CLASS_MAP.get(var_cls._var_type_name, Variable)
     return target_cls(leaf_val, **meta)
 
 

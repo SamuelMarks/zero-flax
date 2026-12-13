@@ -8,9 +8,8 @@ parameter signatures and mathematical forward-pass execution.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Optional, Tuple, Union
+from typing import Optional, Tuple, TypeAlias, Union
 
-from typing_extensions import TypeAlias
 from zero_jax import lax as jlax
 from zero_jax import numpy as jnp
 

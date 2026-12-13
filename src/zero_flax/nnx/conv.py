@@ -15,6 +15,13 @@ from ml_switcheroo_compiler.ops.configs import ConvConfig
 from zero_jax import numpy as jnp
 from zero_jax.numpy.lax_numpy import _to_tensor, _wrap
 
+from zero_flax._errors import (
+    HyperparameterDomainFault,
+    PaddingModeDomainFault,
+    ShapeDimensionDomainFault,
+    raise_flax_domain_error,
+    to_flax_exception,
+)
 from zero_flax.nnx.module import Module
 from zero_flax.nnx.rnglib import Rngs, RngStream, resolve_rng_key
 from zero_flax.nnx.variables import Param
@@ -96,7 +103,13 @@ def _compute_spatial_padding(
         pad_before = pad_total // 2
         pad_after = pad_total - pad_before
         return (pad_before, pad_after)
-    raise ValueError(f"Unsupported convolution padding mode: {pad_val!r}")
+    raise to_flax_exception(
+        PaddingModeDomainFault(
+            operation="Conv",
+            padding_repr=repr(pad_val),
+            detail=f"Unsupported convolution padding mode: {pad_val!r}",
+        )
+    )
 
 
 def _compute_transpose_spatial_padding(
@@ -132,7 +145,13 @@ def _compute_transpose_spatial_padding(
         pad_a = eff_k - 1
         pad_b = pad_len - pad_a
         return (max(0, pad_a), max(0, pad_b))
-    raise ValueError(f"Unsupported transposed convolution padding mode: {pad_val!r}")
+    raise to_flax_exception(
+        PaddingModeDomainFault(
+            operation="ConvTranspose",
+            padding_repr=repr(pad_val),
+            detail=f"Unsupported transposed convolution padding mode: {pad_val!r}",
+        )
+    )
 
 
 def _resolve_spatial_pads(
@@ -376,16 +395,40 @@ class Conv(Module):
             int(feature_group_count) if feature_group_count is not None else 1
         )
         if self.feature_group_count <= 0:
-            raise ValueError("feature_group_count must be a positive integer.")
+            raise_flax_domain_error(
+                HyperparameterDomainFault(
+                    layer_name="Conv",
+                    param_name="feature_group_count",
+                    actual_repr=repr(self.feature_group_count),
+                    constraint=">= 1",
+                    detail="feature_group_count must be a positive integer.",
+                )
+            )
         if self.in_features % self.feature_group_count != 0:
-            raise ValueError(
-                f"in_features ({self.in_features}) must be divisible by "
-                f"feature_group_count ({self.feature_group_count})."
+            raise_flax_domain_error(
+                HyperparameterDomainFault(
+                    layer_name="Conv",
+                    param_name="feature_group_count",
+                    actual_repr=repr(self.feature_group_count),
+                    constraint=f"divides in_features ({self.in_features})",
+                    detail=(
+                        f"in_features ({self.in_features}) must be divisible by "
+                        f"feature_group_count ({self.feature_group_count})."
+                    ),
+                )
             )
         if self.out_features % self.feature_group_count != 0:
-            raise ValueError(
-                f"out_features ({self.out_features}) must be divisible by "
-                f"feature_group_count ({self.feature_group_count})."
+            raise_flax_domain_error(
+                HyperparameterDomainFault(
+                    layer_name="Conv",
+                    param_name="feature_group_count",
+                    actual_repr=repr(self.feature_group_count),
+                    constraint=f"divides out_features ({self.out_features})",
+                    detail=(
+                        f"out_features ({self.out_features}) must be divisible by "
+                        f"feature_group_count ({self.feature_group_count})."
+                    ),
+                )
             )
         self.use_bias = bool(use_bias)
         self.mask = None if mask is None else ensure_array(mask)
@@ -452,14 +495,28 @@ class Conv(Module):
 
         num_spatial = len(self.kernel_size)
         if x.ndim < num_spatial + 1:
-            raise ValueError(
-                f"Conv expects input with at least {num_spatial + 1} dimensions "
-                f"(*spatial, in_features), got shape {x.shape}."
+            raise_flax_domain_error(
+                ShapeDimensionDomainFault(
+                    operation="Conv",
+                    expected=f"ndim >= {num_spatial + 1}",
+                    actual_shape=x.shape,
+                    detail=(
+                        f"Conv expects input with at least {num_spatial + 1} dimensions "
+                        f"(*spatial, in_features), got shape {x.shape}."
+                    ),
+                )
             )
         if x.shape[-1] != self.in_features:
-            raise ValueError(
-                f"Conv input channel dimension ({x.shape[-1]}) does not match "
-                f"in_features ({self.in_features})."
+            raise_flax_domain_error(
+                ShapeDimensionDomainFault(
+                    operation="Conv",
+                    expected=f"in_features == {self.in_features}",
+                    actual_shape=x.shape,
+                    detail=(
+                        f"Conv input channel dimension ({x.shape[-1]}) does not match "
+                        f"in_features ({self.in_features})."
+                    ),
+                )
             )
         _assert_conv_rank_and_channels(x, self.in_features, k, num_spatial)
 
@@ -493,9 +550,16 @@ class Conv(Module):
             eff_k = (self.kernel_size[idx] - 1) * self.kernel_dilation[idx] + 1
             padded_size = dilated_spatial[idx] + spatial_pads[idx][0] + spatial_pads[idx][1]
             if padded_size < eff_k:
-                raise ValueError(
-                    f"Conv padded spatial size ({padded_size}) is smaller than "
-                    f"effective kernel size ({eff_k}) along spatial axis {idx}."
+                raise_flax_domain_error(
+                    ShapeDimensionDomainFault(
+                        operation="Conv",
+                        expected=f"padded_size >= {eff_k}",
+                        actual_shape=x.shape,
+                        detail=(
+                            f"Conv padded spatial size ({padded_size}) is smaller than "
+                            f"effective kernel size ({eff_k}) along spatial axis {idx}."
+                        ),
+                    )
                 )
 
         if is_circular:
@@ -698,14 +762,28 @@ class ConvTranspose(Module):
 
         num_spatial = len(self.kernel_size)
         if x.ndim < num_spatial + 1:
-            raise ValueError(
-                f"ConvTranspose expects input with at least {num_spatial + 1} dimensions "
-                f"(*spatial, in_features), got shape {x.shape}."
+            raise_flax_domain_error(
+                ShapeDimensionDomainFault(
+                    operation="ConvTranspose",
+                    expected=f"ndim >= {num_spatial + 1}",
+                    actual_shape=x.shape,
+                    detail=(
+                        f"ConvTranspose expects input with at least {num_spatial + 1} dimensions "
+                        f"(*spatial, in_features), got shape {x.shape}."
+                    ),
+                )
             )
         if x.shape[-1] != self.in_features:
-            raise ValueError(
-                f"ConvTranspose input channel dimension ({x.shape[-1]}) does not match "
-                f"in_features ({self.in_features})."
+            raise_flax_domain_error(
+                ShapeDimensionDomainFault(
+                    operation="ConvTranspose",
+                    expected=f"in_features == {self.in_features}",
+                    actual_shape=x.shape,
+                    detail=(
+                        f"ConvTranspose input channel dimension ({x.shape[-1]}) does not match "
+                        f"in_features ({self.in_features})."
+                    ),
+                )
             )
         _assert_conv_rank_and_channels(x, self.in_features, k, num_spatial)
 

@@ -1,16 +1,18 @@
-"""API compliance verifier against `SEMANTIC_PLAN.md` and `ml-ecosystem-snapshots` v0.0.5.
+"""API compliance verifier against `SEMANTIC_PLAN.md` and `ml-ecosystem-snapshots` v0.0.9.
 
 This script verifies that:
 1. No duplicate `grain`, `chex`, `orbax`, or `optax` modules are defined inside `src/zero_flax/`.
-2. Every `flax.nnx` class in `ml-ecosystem-snapshots` v0.0.5 (`flax_nnx_v0.12.10.json`) is
-   implemented on `zero_flax.nnx` with all official parameters, parameter kinds, type annotations,
-   defaults, class attributes, and docstrings (additional parameters/functions are allowed).
+2. The bundled `flax_nnx_v0.12.12.json` snapshot in `ml-ecosystem-snapshots` v0.0.9 passes
+   `prove_envelope_valid` -> `upgrade_to_hydrated` (`ProvenSnapshot[EnvelopeAndHydratedPhase]`)
+   certification, and every `flax.nnx` class is implemented on `zero_flax.nnx` with all official
+   parameters, parameter kinds, type annotations, defaults, and docstrings.
 3. Every API listed in `SEMANTIC_PLAN.md` exists and is exported on its target module.
 """
 
 from __future__ import annotations
 
 import importlib
+import importlib.resources as importlib_resources
 import inspect
 import json
 import os
@@ -20,10 +22,19 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import FunctionType
 
-import ml_ecosystem_snapshots
+from ml_ecosystem_snapshots.errors import format_snapshot_error
+from ml_ecosystem_snapshots.proofs import (
+    EnvelopeAndHydratedPhase,
+    ProvenSnapshot,
+    prove_envelope_valid,
+    upgrade_to_hydrated,
+)
+from ml_switcheroo_ir import Err, Invalid, Ok, Result
 
 from zero_flax import nnx as zero_nnx
 from zero_flax.nnx.module import Module
+
+RELEASE_SNAPSHOT_FILENAME: str = "flax_nnx_v0.12.12.json"
 
 FORBIDDEN_SUBMODULE_NAMES: frozenset[str] = frozenset(
     {
@@ -74,14 +85,37 @@ NNX_CLASS_REGISTRY: Mapping[str, type[Module]] = {
 
 
 def _default_snapshot_path() -> Path:
-    """Resolve the path to ``flax_nnx_v0.12.10.json`` bundled in ``ml-ecosystem-snapshots`` v0.0.5.
+    """Resolve the path to ``flax_nnx_v0.12.12.json`` bundled in ``ml-ecosystem-snapshots`` v0.0.9.
 
     Returns:
-        Path to ``flax_nnx_v0.12.10.json``.
+        Path to ``flax_nnx_v0.12.12.json``.
     """
-    pkg_file = ml_ecosystem_snapshots.__file__
-    base_dir = Path(pkg_file).parent if pkg_file is not None else Path(".")
-    return base_dir / "snapshots" / "flax_nnx_v0.12.10.json"
+    pkg_root = Path(str(importlib_resources.files("ml_ecosystem_snapshots")))
+    return pkg_root / "snapshots" / RELEASE_SNAPSHOT_FILENAME
+
+
+def certify_flax_snapshot_result(
+    snapshot_path: Path | None = None,
+) -> Result[str, ProvenSnapshot[EnvelopeAndHydratedPhase]]:
+    """Certify a Flax NNX snapshot file into ``ProvenSnapshot[EnvelopeAndHydratedPhase]``.
+
+    Args:
+        snapshot_path: Optional explicit path to ``flax_nnx_v0.12.12.json``.
+
+    Returns:
+        ``Ok(ProvenSnapshot[EnvelopeAndHydratedPhase])`` or ``Err(diagnostic_str)``.
+    """
+    resolved = snapshot_path if snapshot_path is not None else _default_snapshot_path()
+    if not resolved.is_file():
+        return Err(f"Snapshot file not found: {resolved}")
+    raw_payload = json.loads(resolved.read_text(encoding="utf-8"))
+    env_val = prove_envelope_valid(raw_payload)
+    if isinstance(env_val, Invalid):
+        return Err(" | ".join(format_snapshot_error(err) for err in env_val.errors.to_tuple()))
+    hyd_val = upgrade_to_hydrated(env_val.value)
+    if isinstance(hyd_val, Invalid):
+        return Err(" | ".join(format_snapshot_error(err) for err in hyd_val.errors.to_tuple()))
+    return Ok(hyd_val.value)
 
 
 def verify_no_forbidden_submodules(src_root: str = "src/zero_flax") -> list[str]:
@@ -145,19 +179,22 @@ def _get_init_fn(cls_obj: type[Module]) -> FunctionType:
     return members["__init__"]
 
 
-def verify_snapshot_v005(
+def verify_snapshot_v009(
     snapshot_path: Path | None = None,
     registry: Mapping[str, type[Module]] = NNX_CLASS_REGISTRY,
+    require_proven_envelope: bool = False,
 ) -> tuple[int, int, list[str]]:
-    """Validate ``zero_flax.nnx`` against the ``flax.nnx`` entries in ``ml-ecosystem-snapshots`` v0.0.5.
+    """Validate ``zero_flax.nnx`` against ``flax.nnx`` entries in ``ml-ecosystem-snapshots`` v0.0.9.
 
     Ensures that every ``flax.nnx`` class in the snapshot exists in ``zero_flax.nnx`` and implements
     at a minimum every parameter, parameter kind, default presence, type annotation, and docstring
-    from the v0.0.5 snapshot (while allowing additional parameters/functions).
+    from the v0.0.9 snapshot (while allowing additional parameters/functions).
 
     Args:
-        snapshot_path: Optional explicit path to ``flax_nnx_v0.12.10.json``.
+        snapshot_path: Optional explicit path to ``flax_nnx_v0.12.12.json``.
         registry: Mapping of class names to ``zero_flax.nnx`` class objects.
+        require_proven_envelope: Whether to require ``ProvenSnapshot[EnvelopeAndHydratedPhase]``
+            validation prior to inspecting layer entries.
 
     Returns:
         Tuple ``(compliant_count, total_count, violations)``.
@@ -165,6 +202,11 @@ def verify_snapshot_v005(
     resolved_path = snapshot_path if snapshot_path is not None else _default_snapshot_path()
     if not resolved_path.exists():
         return 0, 0, [f"Snapshot file not found: {resolved_path}"]
+
+    if require_proven_envelope:
+        cert_res = certify_flax_snapshot_result(resolved_path)
+        if isinstance(cert_res, Err):
+            return 0, 0, [cert_res.error]
 
     raw_data = json.loads(resolved_path.read_text(encoding="utf-8"))
     categories = raw_data.get("categories", {}) if isinstance(raw_data, Mapping) else {}
@@ -187,9 +229,13 @@ def verify_snapshot_v005(
             violations.append(f"{api_path}: Missing class '{cls_name}' in zero_flax.nnx")
             continue
 
-        cls_doc = cls_obj.__doc__ or ""
+        raw_cls_doc = inspect.getdoc(cls_obj) or ""
+        base_cls_doc = inspect.getdoc(Module) or ""
+        cls_doc = "" if (cls_obj is not Module and raw_cls_doc == base_cls_doc) else raw_cls_doc
         init_fn = _get_init_fn(cls_obj)
-        init_doc = init_fn.__doc__ or ""
+        raw_init_doc = inspect.getdoc(init_fn) or ""
+        base_init_doc = inspect.getdoc(_get_init_fn(Module)) or ""
+        init_doc = "" if (cls_obj is not Module and raw_init_doc == base_init_doc) else raw_init_doc
         if not cls_doc.strip():
             violations.append(f"{api_path}: Missing class docstring")
             continue
@@ -245,6 +291,22 @@ def verify_snapshot_v005(
     return compliant, total, violations
 
 
+def verify_snapshot_v005(
+    snapshot_path: Path | None = None,
+    registry: Mapping[str, type[Module]] = NNX_CLASS_REGISTRY,
+) -> tuple[int, int, list[str]]:
+    """Backwards-compatible alias forwarding to ``verify_snapshot_v009``.
+
+    Args:
+        snapshot_path: Optional explicit path to a Flax NNX JSON snapshot.
+        registry: Mapping of class names to ``zero_flax.nnx`` class objects.
+
+    Returns:
+        Tuple ``(compliant_count, total_count, violations)``.
+    """
+    return verify_snapshot_v009(snapshot_path=snapshot_path, registry=registry)
+
+
 def verify_semantic_plan(plan_path: str = "SEMANTIC_PLAN.md") -> tuple[int, int, list[str]]:
     """Verify all APIs listed in ``plan_path`` exist and are exported on their target modules.
 
@@ -289,11 +351,11 @@ def main(
     snapshot_path: Path | None = None,
     src_root: str = "src/zero_flax",
 ) -> int:
-    """Execute the API compliance verification check against `SEMANTIC_PLAN.md` and `ml-ecosystem-snapshots` v0.0.5.
+    """Execute the API compliance check against `SEMANTIC_PLAN.md` and `ml-ecosystem-snapshots` v0.0.9.
 
     Args:
         argv: Optional command-line arguments (optional path to ``SEMANTIC_PLAN.md``).
-        snapshot_path: Optional explicit path to ``flax_nnx_v0.12.10.json``.
+        snapshot_path: Optional explicit path to ``flax_nnx_v0.12.12.json``.
         src_root: Source directory checked for forbidden duplicate sibling modules.
 
     Returns:
@@ -308,9 +370,12 @@ def main(
             print(f"  - {err}")
         return 1
 
-    snap_ok, snap_total, snap_errs = verify_snapshot_v005(snapshot_path=snapshot_path)
+    snap_ok, snap_total, snap_errs = verify_snapshot_v009(
+        snapshot_path=snapshot_path,
+        require_proven_envelope=(snapshot_path is None),
+    )
     if snap_errs:
-        print(f"Snapshot v0.0.5 Check Failed: {snap_ok}/{snap_total} classes compliant.")
+        print(f"Snapshot v0.0.9 Check Failed: {snap_ok}/{snap_total} classes compliant.")
         for err in snap_errs:
             print(f"  - {err}")
         return 1
@@ -318,7 +383,7 @@ def main(
     implemented, total, unimplemented = verify_semantic_plan(plan_file)
     if total == 0:
         print(
-            f"{plan_file} not found or empty; Snapshot v0.0.5 passed ({snap_ok}/{snap_total} classes)."
+            f"{plan_file} not found or empty; Snapshot v0.0.9 passed ({snap_ok}/{snap_total} classes)."
         )
         return 0
     if unimplemented:
@@ -329,7 +394,7 @@ def main(
 
     print(
         f"Compliance Check Passed! 100% compliant ({implemented}/{total} plan APIs, "
-        f"{snap_ok}/{snap_total} ml-ecosystem-snapshots v0.0.5 classes)."
+        f"{snap_ok}/{snap_total} ml-ecosystem-snapshots v0.0.9 classes)."
     )
     return 0
 

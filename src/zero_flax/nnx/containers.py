@@ -14,13 +14,18 @@ from typing import (
     Protocol,
     SupportsIndex,
     Tuple,
+    TypeAlias,
+    TypeGuard,
     TypeVar,
     Union,
     runtime_checkable,
 )
 
-from typing_extensions import TypeAlias, TypeGuard
-
+from zero_flax._errors import (
+    StateKeyDomainFault,
+    TransformTargetDomainFault,
+    raise_flax_domain_error,
+)
 from zero_flax.nnx.module import Module
 from zero_flax.nnx.variables import AnyVariable, Variable, VariableBase
 from zero_flax.types import ArrayLike, JaxArray, MetadataValue
@@ -292,13 +297,12 @@ class List(Module, list[ItemT], Generic[ItemT]):
             it: Optional iterable of elements to populate the list.
             _pytree__has_int_keys: Pytree integer-key marker matching ``flax.nnx.List``.
         """
-        Module.__init__(self)
+        super().__init__()
         self._allows_dynamic_variables = True
         self._pytree__has_int_keys = bool(_pytree__has_int_keys)
+        self.clear()
         if it is not None:
-            list.__init__(self, it)
-        else:
-            list.__init__(self)
+            self.extend(it)
         self._rebuild_registries()
         self.finish_init()
 
@@ -347,7 +351,14 @@ class List(Module, list[ItemT], Generic[ItemT]):
         )
         for key in all_keys:
             if not key.isdigit():
-                raise KeyError(f"Invalid non-integer index key {key!r} in List state update.")
+                raise_flax_domain_error(
+                    StateKeyDomainFault(
+                        key=key,
+                        container_name="List",
+                        reason="non_integer_index",
+                        detail=f"Invalid non-integer index key {key!r} in List state update.",
+                    )
+                )
             idx = int(key)
             if key in self._children:
                 indexed_updates[idx] = self._children[key]
@@ -564,7 +575,14 @@ class Sequential(Module):
         cur: Union[ArrayLike, Tuple[ArrayLike, ...]] = x
         for idx, fn in enumerate(self.layers):
             if not _as_layer_callable(fn):
-                raise TypeError(f"Sequential layer {fn!r} is not callable.")
+                raise_flax_domain_error(
+                    TransformTargetDomainFault(
+                        transform_name="Sequential",
+                        target_repr=repr(fn),
+                        detail=f"Sequential layer {fn!r} is not callable.",
+                        is_type_error=True,
+                    )
+                )
             if idx == 0 and (args or kwargs):
                 first_in: ArrayLike = cur[0] if isinstance(cur, tuple) else cur
                 cur = fn(first_in, *args, **kwargs)

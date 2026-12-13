@@ -1,8 +1,16 @@
-"""Dependency isolation verifier for the zero-flax repository.
+"""Bidirectional dependency isolation and runtime manifest verifier for `zero-flax`.
 
-This script inspects Python files in `src/zero_flax` to ensure that only
-Python standard library modules and approved `ml-switcheroo` / `zero-*`
-ecosystem packages are imported at runtime.
+This script enforces:
+1. Runtime source files in `src/zero_flax/` import strictly Python standard library
+   modules plus packages explicitly declared in `requirements.txt` (`ml_switcheroo_ir`,
+   `ml_switcheroo_compiler`, `zero_jax`, `zero_chex`, `zero_grain`, `zero_optax`,
+   `zero_orbax`, and `zero_flax`).
+2. Test-only dependencies (`ml_ecosystem_snapshots`, `pydantic`, `cdd`, `pytest`,
+   `numpy`) are permitted in `scripts/` and `tests/` and forbidden in `src/zero_flax/`.
+3. Unused upstream packages (`ml_switcheroo`) are actively rejected across `src/`,
+   `scripts/`, and `tests/`.
+4. Every package declared in `requirements.txt` has at least one active import in
+   `src/zero_flax/` ("Only depend if you use them").
 """
 
 from __future__ import annotations
@@ -10,44 +18,67 @@ from __future__ import annotations
 import ast
 import importlib.util
 import os
+import re
 import sys
 import sysconfig
 from collections.abc import Sequence
+from pathlib import Path
 
-ALLOWED_3RD_PARTY: frozenset[str] = frozenset(
+ALLOWED_RUNTIME_3RD_PARTY: frozenset[str] = frozenset(
     {
-        "pydantic",
-        "cdd",
-        "typing_extensions",
         "ml_switcheroo_ir",
-        "ml_switcheroo",
         "ml_switcheroo_compiler",
-        "ml_ecosystem_snapshots",
         "zero_jax",
-        "zero_grain",
-        "grain",
-        "zero_orbax",
-        "orbax",
         "zero_chex",
-        "chex",
+        "zero_grain",
         "zero_optax",
-        "optax",
+        "zero_orbax",
         "zero_flax",
     }
 )
+
+ALLOWED_TEST_AND_SCRIPT_3RD_PARTY: frozenset[str] = ALLOWED_RUNTIME_3RD_PARTY | frozenset(
+    {
+        "ml_ecosystem_snapshots",
+        "pydantic",
+        "cdd",
+        "pytest",
+        "numpy",
+        "scripts",
+    }
+)
+
+FORBIDDEN_EVERYWHERE: frozenset[str] = frozenset({"ml_switcheroo"})
+
+DIST_TO_IMPORT_NAME: dict[str, str] = {
+    "ml-switcheroo-ir": "ml_switcheroo_ir",
+    "ml-switcheroo-compiler": "ml_switcheroo_compiler",
+    "ml-ecosystem-snapshots": "ml_ecosystem_snapshots",
+    "ml-switcheroo": "ml_switcheroo",
+    "zero-jax": "zero_jax",
+    "zero-chex": "zero_chex",
+    "zero-grain": "zero_grain",
+    "zero-optax": "zero_optax",
+    "zero-orbax": "zero_orbax",
+    "pydantic": "pydantic",
+    "cdd": "cdd",
+    "cdd-python": "cdd",
+}
 
 
 def is_stdlib(module_name: str) -> bool:
     """Check whether ``module_name`` belongs to the Python standard library.
 
     Args:
-        module_name: Import module name to check.
+        module_name: Top-level import module name to check.
 
     Returns:
         ``True`` if ``module_name`` is a standard library or builtin module.
     """
     base_module = module_name.split(".")[0]
-    if base_module in sys.builtin_module_names:
+    if base_module == "__future__" or base_module in sys.builtin_module_names:
+        return True
+    if base_module in sys.stdlib_module_names:
         return True
 
     spec = importlib.util.find_spec(base_module)
@@ -60,7 +91,7 @@ def is_stdlib(module_name: str) -> bool:
 
 
 def collect_src_files(paths: Sequence[str]) -> list[str]:
-    """Collect ``.py`` files from ``paths`` (defaulting to ``src/zero_flax``).
+    """Collect ``.py`` files from ``paths`` (defaulting to ``src/zero_flax``, ``scripts``, ``tests``).
 
     Args:
         paths: Sequence of file or directory paths.
@@ -68,7 +99,7 @@ def collect_src_files(paths: Sequence[str]) -> list[str]:
     Returns:
         Sorted list of Python source file paths.
     """
-    targets = list(paths) if len(paths) > 0 else ["src/zero_flax"]
+    targets = list(paths) if len(paths) > 0 else ["src/zero_flax", "scripts", "tests"]
     result: list[str] = []
     for path in targets:
         if os.path.isfile(path):
@@ -81,14 +112,14 @@ def collect_src_files(paths: Sequence[str]) -> list[str]:
     return sorted(set(result))
 
 
-def check_file(filepath: str) -> bool:
-    """Verify that ``filepath`` contains no unauthorized third-party imports.
+def extract_file_imports(filepath: str) -> tuple[bool, set[str]]:
+    """Parse ``filepath`` and collect all top-level imported module names.
 
     Args:
-        filepath: Path to the Python source file to inspect.
+        filepath: Path to the Python file to parse.
 
     Returns:
-        ``True`` if all imports are allowed, ``False`` otherwise.
+        Pair ``(syntax_ok, top_level_import_names)``.
     """
     with open(filepath, encoding="utf-8") as handle:
         content = handle.read()
@@ -97,7 +128,7 @@ def check_file(filepath: str) -> bool:
         tree = ast.parse(content, filename=filepath)
     except SyntaxError as exc:
         print(f"SyntaxError in {filepath}: {exc}")
-        return False
+        return False, set()
 
     imports: set[str] = set()
     for node in ast.walk(tree):
@@ -106,10 +137,43 @@ def check_file(filepath: str) -> bool:
                 imports.add(alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             imports.add(node.module.split(".")[0])
+    return True, imports
 
+
+def _is_runtime_src_path(filepath: str) -> bool:
+    """Determine whether ``filepath`` belongs to ``src/zero_flax/``.
+
+    Args:
+        filepath: Candidate file path string.
+
+    Returns:
+        ``True`` when ``filepath`` is inside ``src/``.
+    """
+    norm = filepath.replace(chr(92), "/")
+    return norm.startswith("src/") or "/src/zero_flax/" in norm
+
+
+def check_file(filepath: str) -> bool:
+    """Verify that ``filepath`` contains no unauthorized or forbidden third-party imports.
+
+    Args:
+        filepath: Path to the Python source file to inspect.
+
+    Returns:
+        ``True`` if all imports are allowed for ``filepath``'s tier, ``False`` otherwise.
+    """
+    ok, imports = extract_file_imports(filepath)
+    if not ok:
+        return False
+
+    allowed = (
+        ALLOWED_RUNTIME_3RD_PARTY
+        if _is_runtime_src_path(filepath)
+        else ALLOWED_TEST_AND_SCRIPT_3RD_PARTY
+    )
     unauthorized: list[str] = []
     for mod in sorted(imports):
-        if mod not in ALLOWED_3RD_PARTY and not is_stdlib(mod):
+        if mod in FORBIDDEN_EVERYWHERE or (mod not in allowed and not is_stdlib(mod)):
             unauthorized.append(mod)
 
     if unauthorized:
@@ -118,14 +182,75 @@ def check_file(filepath: str) -> bool:
     return True
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run dependency isolation checks across all target source files.
+def parse_manifest_distributions(requirements_path: Path) -> list[str]:
+    """Extract normalized distribution names declared in ``requirements.txt``.
+
+    Args:
+        requirements_path: Path to ``requirements.txt``.
+
+    Returns:
+        Ordered list of lowercase hyphenated distribution names.
+    """
+    if not requirements_path.is_file():
+        return []
+    dists: list[str] = []
+    for raw_line in requirements_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("-"):
+            continue
+        token = re.split(r"[\s@>=<!~\[]", line, maxsplit=1)[0]
+        dists.append(token.lower().replace("_", "-"))
+    return dists
+
+
+def check_manifest_used_deps(
+    requirements_path: Path = Path("requirements.txt"),
+    src_root: str = "src/zero_flax",
+) -> list[str]:
+    """Verify every package declared in ``requirements_path`` is actively imported in ``src_root``.
+
+    Args:
+        requirements_path: Path to runtime ``requirements.txt``.
+        src_root: Runtime source directory to scan for active imports.
+
+    Returns:
+        List of violation messages for any unused or unmapped runtime dependency.
+    """
+    if not requirements_path.is_file() or not os.path.isdir(src_root):
+        return []
+    observed_imports: set[str] = set()
+    for fpath in collect_src_files([src_root]):
+        ok, imps = extract_file_imports(fpath)
+        if ok:
+            observed_imports.update(imps)
+
+    violations: list[str] = []
+    for dist in parse_manifest_distributions(requirements_path):
+        imp_name = DIST_TO_IMPORT_NAME.get(dist, dist.replace("-", "_"))
+        if imp_name in FORBIDDEN_EVERYWHERE:
+            violations.append(
+                f"{requirements_path}: forbidden package '{dist}' declared in runtime manifest"
+            )
+        elif imp_name not in observed_imports:
+            violations.append(
+                f"{requirements_path}: declared runtime dependency '{dist}' ('{imp_name}') "
+                f"is unused in {src_root}"
+            )
+    return violations
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    requirements_path: Path = Path("requirements.txt"),
+) -> int:
+    """Run bidirectional dependency isolation and manifest hygiene checks.
 
     Args:
         argv: Optional command-line file/directory arguments.
+        requirements_path: Path to runtime ``requirements.txt`` checked when scanning default paths.
 
     Returns:
-        Exit code ``0`` if all files pass, ``1`` otherwise.
+        Exit code ``0`` if all files and manifests pass, ``1`` otherwise.
     """
     args = list(argv) if argv is not None else sys.argv[1:]
     files = collect_src_files(args)
@@ -133,6 +258,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     for filepath in files:
         if not check_file(filepath):
             all_passed = False
+
+    if len(args) == 0 or "src/zero_flax" in args:
+        unused_errs = check_manifest_used_deps(requirements_path=requirements_path)
+        if unused_errs:
+            for err in unused_errs:
+                print(f"Error: {err}")
+            all_passed = False
+
     if not all_passed:
         return 1
     print(f"Dependency check passed across {len(files)} files.")

@@ -1,6 +1,6 @@
 # Semantic Implementation Plan
 
-This document outlines the exhaustive checklist for implementing true mathematical and semantic behavior for the `zero-flax` API surface against `ml-ecosystem-snapshots` v0.0.5 (`flax_nnx_v0.12.10.json`).
+This document outlines the exhaustive checklist for implementing true mathematical and semantic behavior for the `zero-flax` API surface against `ml-ecosystem-snapshots` v0.0.9 (`flax_nnx_v0.12.12.json`).
 
 Note: `grain`, `chex`, `orbax`, and `optax` are **not** replicated here; they are implemented in their dedicated sibling repositories (`../zero-grain`, `../zero-chex`, `../zero-orbax`, and `../zero-optax`).
 

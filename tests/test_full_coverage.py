@@ -10,6 +10,7 @@ import zero_flax.nnx as nnx
 from zero_flax.nnx import state
 from zero_flax.nnx.linear import Einsum, Linear, LinearGeneral
 from zero_flax.nnx.missing import filterlib, rnglib, variables
+from zero_flax.types import ArrayLike, JaxArray, ensure_array
 
 
 def test_containers() -> None:
@@ -338,3 +339,133 @@ def test_normalization_and_stochastic_variants() -> None:
     d_out = np.asarray(d(x))
     assert d_out.shape == (2, 3)
     assert np.all((d_out == 0.0) | np.isclose(d_out, x * 2.0))
+
+    ln_exact = nnx.LayerNorm(3, use_fast_variance=False, use_scale=False, use_bias=False)
+    ln_exact_out = np.asarray(ln_exact(x))
+    np.testing.assert_allclose(np.mean(ln_exact_out, axis=-1), np.zeros((2,)), atol=1e-5)
+
+    mask = np.array([[True, True, False], [True, False, True]])
+    ln_masked_fast = nnx.LayerNorm(3, use_fast_variance=True, use_scale=False, use_bias=False)
+    ln_masked_out = np.asarray(ln_masked_fast(x, mask=mask))
+    assert ln_masked_out.shape == (2, 3)
+
+
+def test_iter_graph_variable_shape_and_transform_branches() -> None:
+    """Verify iter_graph on State leaves, array Variable.shape, Vmap state axes, and Scan branches."""
+    arr_param = variables.Param(np.ones((2, 3), dtype=np.float32))
+    assert arr_param.shape == (2, 3)
+    graph_entries = list(nnx.iter_graph(state.State({"p": arr_param})))
+    assert len(graph_entries) == 2
+    assert graph_entries[1][0] == ("p",)
+    assert graph_entries[1][1] is arr_param
+
+    class NestedMixedVarModule(nnx.Module):
+        """Module holding both a child Linear (Param) and a BatchStat variable."""
+
+        child: nnx.Linear
+        running: variables.BatchStat[JaxArray]
+
+        def __init__(self) -> None:
+            """Initialize child Linear and non-Param BatchStat leaf."""
+            super().__init__()
+            self.child = self.register_child(
+                "child",
+                nnx.Linear(2, 2, use_bias=False, kernel_init=initializers.ones),
+            )
+            self.running = self.register_variable(
+                "running",
+                variables.BatchStat(ensure_array([1.0, 1.0])),
+            )
+            self.finish_init()
+
+        def __call__(self, x_in: ArrayLike) -> JaxArray:
+            """Project ``x_in`` through ``self.child`` and add ``self.running``.
+
+            Args:
+                x_in: Input feature vector or batch.
+
+            Returns:
+                Output ``JaxArray``.
+            """
+            return self.child(x_in) + self.running.value
+
+    vmapped_mixed = nnx.Vmap(
+        NestedMixedVarModule(),
+        in_axes=0,
+        out_axes=0,
+        variable_axes={variables.Param: 0},
+    )
+    vm_out = np.asarray(vmapped_mixed(np.ones((3, 2), dtype=np.float32)))
+    np.testing.assert_allclose(vm_out, np.full((3, 2), 3.0, dtype=np.float32))
+
+    def tuple_data_transform(
+        *t_args: ArrayLike | tuple[ArrayLike, ...],
+        **_t_kwargs: ArrayLike,
+    ) -> tuple[ArrayLike, ...]:
+        """Return a tuple wrapper so Scan's tuple data_transform guard is exercised.
+
+        Args:
+            *t_args: Positional sequence tensor arguments.
+            **_t_kwargs: Unused keyword arguments.
+
+        Returns:
+            Single-element tuple wrapping the first tensor argument.
+        """
+        first = t_args[0] if t_args else 0.0
+        return (first,) if not isinstance(first, tuple) else first
+
+    def single_step(
+        *s_args: ArrayLike | tuple[ArrayLike, ...],
+        **_s_kwargs: ArrayLike,
+    ) -> JaxArray:
+        """Double the step tensor in a 1-arg Scan.
+
+        Args:
+            *s_args: Positional step arguments.
+            **_s_kwargs: Unused keyword arguments.
+
+        Returns:
+            Doubled step ``JaxArray``.
+        """
+        raw = s_args[0] if s_args else 0.0
+        arr = ensure_array(raw[0] if isinstance(raw, tuple) else raw)
+        return arr * 2.0
+
+    scan_1 = nnx.Scan(single_step, in_axes=0, out_axes=0, data_transform=tuple_data_transform)
+    s1_out = np.asarray(scan_1(np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)))
+    np.testing.assert_allclose(s1_out, np.array([[2.0, 4.0], [6.0, 8.0]], dtype=np.float32))
+
+    def carry_step(
+        *c_args: ArrayLike | tuple[ArrayLike, ...],
+        **_c_kwargs: ArrayLike,
+    ) -> tuple[JaxArray, JaxArray]:
+        """Accumulate the step tensor into the carry tensor and emit the updated carry.
+
+        Args:
+            *c_args: Positional ``(carry, x_step)`` arguments.
+            **_c_kwargs: Unused keyword arguments.
+
+        Returns:
+            Pair ``(next_carry, step_output)``.
+        """
+        c_raw = c_args[0] if len(c_args) > 0 else 0.0
+        x_raw = c_args[1] if len(c_args) > 1 else 0.0
+        c_arr = ensure_array(c_raw[0] if isinstance(c_raw, tuple) else c_raw)
+        x_arr = ensure_array(x_raw[0] if isinstance(x_raw, tuple) else x_raw)
+        nxt = c_arr + x_arr
+        return nxt, nxt
+
+    scan_rev = nnx.Scan(
+        carry_step,
+        in_axes=0,
+        out_axes=0,
+        reverse=True,
+        data_transform=tuple_data_transform,
+    )
+    init_c = np.array([0.0], dtype=np.float32)
+    seq_xs = np.array([[1.0], [10.0]], dtype=np.float32)
+    rev_res = scan_rev(init_c, seq_xs)
+    assert isinstance(rev_res, tuple)
+    final_c, stacked_y = rev_res
+    np.testing.assert_allclose(np.asarray(final_c), np.array([11.0], dtype=np.float32))
+    np.testing.assert_allclose(np.asarray(stacked_y), np.array([[10.0], [11.0]], dtype=np.float32))

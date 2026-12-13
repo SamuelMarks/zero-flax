@@ -1,16 +1,20 @@
-"""AST-based static typing and reflection linter for the zero-flax repository.
+"""AST-based static typing, anti-dunder, and reflection linter for `zero-flax`.
 
 This script inspects Python files in `src/zero_flax`, `scripts`, and `tests` to
 enforce:
 - Zero imports or annotations of `typing.Any`
 - Zero annotations or base classes using `object`
 - Zero imports or calls of `typing.cast`
+- Zero calls to `.unwrap()`
 - Zero calls to `getattr`, `setattr`, `hasattr`, `delattr`, `vars`, `globals`,
-  `locals`, `eval`, or `exec` in `src/zero_flax`
-- Zero dunder reflection attribute accesses (`__dict__`, `__setattr__`,
-  `__getattribute__`, `__new__`, `__class__`) in `src/zero_flax`
-- Zero `assert` statements in `src/zero_flax`
-- Zero `# type: ignore` comments
+  `locals`, `eval`, `exec`, `compile`, or `__import__` across `src/`, `scripts/`, and `tests/`
+- Zero banned dunder reflection attribute accesses (`__dict__`, `__class__`, `__name__`,
+  `__bases__`, `__mro__`, `__subclasses__`, `__globals__`, `__code__`, `__closure__`,
+  `__func__`, `__self__`, `__qualname__`, `__annotations__`, `__doc__`, `__file__`,
+  `__setattr__`, `__getattribute__`, `__getattr__`, `__delattr__`, `__new__`) across
+  `src/`, `scripts/`, and `tests/`
+- Zero `if TYPE_CHECKING:` blocks, `# noqa` suppressions, or `assert` statements in `src/zero_flax`
+- Zero `# type: ignore`, `# pragma: no cover`, or `# pragma: no branch` comments anywhere
 - Explicit parameter and return type annotations on every function and method
 """
 
@@ -32,10 +36,34 @@ BANNED_REFLECTION_CALLS: frozenset[str] = frozenset(
         "locals",
         "eval",
         "exec",
+        "compile",
+        "__import__",
     }
 )
+
 BANNED_DUNDER_ATTRS: frozenset[str] = frozenset(
-    {"__dict__", "__setattr__", "__getattribute__", "__new__", "__class__"}
+    {
+        "__dict__",
+        "__class__",
+        "__name__",
+        "__bases__",
+        "__mro__",
+        "__subclasses__",
+        "__globals__",
+        "__code__",
+        "__closure__",
+        "__func__",
+        "__self__",
+        "__qualname__",
+        "__annotations__",
+        "__doc__",
+        "__file__",
+        "__setattr__",
+        "__getattribute__",
+        "__getattr__",
+        "__delattr__",
+        "__new__",
+    }
 )
 
 
@@ -61,7 +89,7 @@ def collect_python_files(paths: Sequence[str]) -> list[str]:
 
 
 def check_file(filepath: str) -> list[str]:
-    """Inspect a single Python file for typing, cast, assert, and reflection violations.
+    """Inspect a single Python file for typing, cast, unwrap, pragma, and reflection violations.
 
     Args:
         filepath: Path to the Python source file to inspect.
@@ -77,10 +105,19 @@ def check_file(filepath: str) -> list[str]:
     is_src = norm_path.startswith("src/") or "/src/zero_flax/" in norm_path
     is_self_linter = norm_path.endswith("lint_typing.py")
 
+    type_ignore_marker = "# type:" + " ignore"
+    pragma_no_cover = "# pragma:" + " no cover"
+    pragma_no_branch = "# pragma:" + " no branch"
+    noqa_marker = "#" + " noqa"
+
     if not is_self_linter:
         for line_no, line in enumerate(source.splitlines(), start=1):
-            if "# type:" + " ignore" in line:
+            if type_ignore_marker in line:
                 violations.append(f"{filepath}:{line_no}: forbidden type-ignore comment")
+            if pragma_no_cover in line or pragma_no_branch in line:
+                violations.append(f"{filepath}:{line_no}: forbidden coverage pragma comment")
+            if is_src and noqa_marker in line:
+                violations.append(f"{filepath}:{line_no}: forbidden noqa suppression in src/")
 
     tree = ast.parse(source, filename=filepath)
 
@@ -91,15 +128,23 @@ def check_file(filepath: str) -> list[str]:
             for alias in node.names:
                 if alias.name in ("Any", "cast"):
                     violations.append(f"{filepath}:{node.lineno}: forbidden import '{alias.name}'")
+                if is_src and alias.name == "TYPE_CHECKING":
+                    violations.append(
+                        f"{filepath}:{node.lineno}: forbidden 'TYPE_CHECKING' import in src/"
+                    )
         elif isinstance(node, ast.Name):
             if node.id == "Any":
                 violations.append(f"{filepath}:{node.lineno}: forbidden usage of 'Any'")
             elif node.id == "object":
                 violations.append(f"{filepath}:{node.lineno}: forbidden usage of 'object'")
+            elif is_src and node.id == "TYPE_CHECKING":
+                violations.append(
+                    f"{filepath}:{node.lineno}: forbidden usage of 'TYPE_CHECKING' in src/"
+                )
         elif isinstance(node, ast.Attribute):
             if node.attr == "Any":
                 violations.append(f"{filepath}:{node.lineno}: forbidden attribute '.Any'")
-            if is_src and node.attr in BANNED_DUNDER_ATTRS:
+            if node.attr in BANNED_DUNDER_ATTRS:
                 violations.append(
                     f"{filepath}:{node.lineno}: forbidden dunder access '.{node.attr}'"
                 )
@@ -107,12 +152,15 @@ def check_file(filepath: str) -> list[str]:
             if isinstance(node.func, ast.Name):
                 if node.func.id == "cast":
                     violations.append(f"{filepath}:{node.lineno}: forbidden call to 'cast()'")
-                if is_src and node.func.id in BANNED_REFLECTION_CALLS:
+                if node.func.id in BANNED_REFLECTION_CALLS:
                     violations.append(
                         f"{filepath}:{node.lineno}: forbidden reflection call '{node.func.id}()'"
                     )
-            elif isinstance(node.func, ast.Attribute) and node.func.attr == "cast":
-                violations.append(f"{filepath}:{node.lineno}: forbidden call to '.cast()'")
+            elif isinstance(node.func, ast.Attribute):
+                if node.func.attr == "cast":
+                    violations.append(f"{filepath}:{node.lineno}: forbidden call to '.cast()'")
+                elif node.func.attr == "unwrap":
+                    violations.append(f"{filepath}:{node.lineno}: forbidden call to '.unwrap()'")
 
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.returns is None:
@@ -142,7 +190,7 @@ def check_file(filepath: str) -> list[str]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the typing and reflection linter across target paths.
+    """Run the typing, dunder, and reflection linter across target paths.
 
     Args:
         argv: Optional sequence of command-line arguments (defaults to ``src/zero_flax``, ``scripts``, ``tests``).
@@ -162,7 +210,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"ERROR: {v}")
         return 1
 
-    print(f"Typing lint passed across {len(files)} files (0 Any, 0 object, 0 cast, 0 reflection).")
+    print(
+        f"Typing lint passed across {len(files)} files "
+        f"(0 Any, 0 object, 0 cast, 0 unwrap, 0 reflection, 0 banned dunders)."
+    )
     return 0
 
 

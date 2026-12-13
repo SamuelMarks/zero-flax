@@ -14,6 +14,13 @@ from zero_jax import lax
 from zero_jax import numpy as jnp
 from zero_jax import random as jrandom
 
+from zero_flax._errors import (
+    HyperparameterDomainFault,
+    ShapeDimensionDomainFault,
+    raise_flax_boundary,
+    raise_flax_domain_error,
+)
+from zero_flax._identifiers import validate_group_divisibility, validate_positive_steps
 from zero_flax.nnx.filterlib import FilterLiteral, PathContains, to_predicate
 from zero_flax.nnx.module import Module, iter_graph
 from zero_flax.nnx.rnglib import Rngs, RngStream, resolve_rng_key
@@ -124,6 +131,22 @@ def _aggregate_moments_across_devices(
     return agg_mean, agg_var
 
 
+def _expand_axes(tensor: JaxArray, axes: Tuple[int, ...]) -> JaxArray:
+    """Insert singleton dimensions into ``tensor`` at each sorted axis in ``axes``.
+
+    Args:
+        tensor: Reduced moment ``JaxArray`` without singleton dimensions.
+        axes: Tuple of non-negative reduction axis indices.
+
+    Returns:
+        Expanded ``JaxArray`` broadcastable against the unreduced input tensor.
+    """
+    out = tensor
+    for ax in sorted(axes):
+        out = ensure_array(jnp.expand_dims(out, axis=ax))
+    return out
+
+
 def _compute_moments(
     arr: JaxArray,
     red_axes: Tuple[int, ...],
@@ -159,7 +182,7 @@ def _compute_moments(
                 mean_sq: JaxArray = jnp.mean(arr * arr, axis=red_axes, keepdims=keepdims)
                 var: JaxArray = jnp.maximum(0.0, mean_sq - mean * mean)
             else:
-                mean_kd = mean if keepdims else jnp.expand_dims(mean, axis=red_axes)
+                mean_kd = mean if keepdims else _expand_axes(mean, red_axes)
                 diff = arr - mean_kd
                 var = jnp.mean(diff * diff, axis=red_axes, keepdims=keepdims)
         else:
@@ -175,7 +198,7 @@ def _compute_moments(
             mean_sq = jnp.sum(arr * arr * m_b, axis=red_axes, keepdims=keepdims) / denom
             var = jnp.maximum(0.0, mean_sq - mean * mean)
         else:
-            mean_kd = mean if keepdims else jnp.expand_dims(mean, axis=red_axes)
+            mean_kd = mean if keepdims else _expand_axes(mean, red_axes)
             diff = (arr - mean_kd) * m_b
             var = jnp.sum(diff * diff, axis=red_axes, keepdims=keepdims) / denom
     else:
@@ -561,7 +584,7 @@ class LayerNorm(Module):
         normed: JaxArray = (arr - mean) / jnp.sqrt(var + self.epsilon)
 
         feat_axes = _normalize_axes(self.feature_axes, arr.ndim)
-        for ax, exp_dim in zip(feat_axes, self.feature_shape):
+        for ax, exp_dim in zip(feat_axes, self.feature_shape, strict=False):
             _assert_feature_dim(arr, ax, exp_dim)
         bcast_shape = [1] * arr.ndim
         for ax in feat_axes:
@@ -709,7 +732,7 @@ class RMSNorm(Module):
         normed: JaxArray = arr / jnp.sqrt(mean_sq + self.epsilon)
         if s_raw is not None:
             feat_axes = _normalize_axes(self.feature_axes, arr.ndim)
-            for ax, exp_dim in zip(feat_axes, self.feature_shape):
+            for ax, exp_dim in zip(feat_axes, self.feature_shape, strict=False):
                 _assert_feature_dim(arr, ax, exp_dim)
             bcast_shape = [1] * arr.ndim
             for ax in feat_axes:
@@ -801,23 +824,58 @@ class GroupNorm(Module):
         self.num_features = int(num_features)
         explicit_ng = not isinstance(num_groups, _UnsetGroupSentinel) and num_groups is not None
         if explicit_ng and group_size is not None:
-            raise ValueError("Cannot specify both 'num_groups' and 'group_size' in GroupNorm.")
-        if group_size is not None:
-            gs = int(group_size)
-            if gs <= 0 or self.num_features % gs != 0:
-                raise ValueError(
-                    f"num_features ({self.num_features}) must be divisible by group_size ({gs})."
+            raise_flax_domain_error(
+                HyperparameterDomainFault(
+                    layer_name="GroupNorm",
+                    param_name="num_groups/group_size",
+                    actual_repr=f"({num_groups!r}, {group_size!r})",
+                    constraint="mutually_exclusive",
+                    detail="Cannot specify both 'num_groups' and 'group_size' in GroupNorm.",
                 )
+            )
+        if group_size is not None:
+            gs = int(
+                raise_flax_boundary(
+                    validate_group_divisibility(
+                        self.num_features,
+                        int(group_size),
+                        layer_name="GroupNorm",
+                        group_label="group_size",
+                        custom_detail=(
+                            f"num_features ({self.num_features}) must be divisible by "
+                            f"group_size ({int(group_size)})."
+                        ),
+                    )
+                )
+            )
             self.group_size = gs
             self.num_groups = self.num_features // gs
         else:
             if num_groups is None:
-                raise ValueError("Either 'num_groups' or 'group_size' must be specified.")
-            ng = 32 if isinstance(num_groups, _UnsetGroupSentinel) else int(num_groups)
-            if ng <= 0 or self.num_features % ng != 0:
-                raise ValueError(
-                    f"num_features ({self.num_features}) must be divisible by num_groups ({ng})."
+                raise_flax_domain_error(
+                    HyperparameterDomainFault(
+                        layer_name="GroupNorm",
+                        param_name="num_groups",
+                        actual_repr="None",
+                        constraint="num_groups or group_size required",
+                        detail="Either 'num_groups' or 'group_size' must be specified.",
+                    )
                 )
+            raw_ng = 32 if isinstance(num_groups, _UnsetGroupSentinel) else int(num_groups)
+            ng = int(
+                raise_flax_boundary(
+                    validate_group_divisibility(
+                        self.num_features,
+                        raw_ng,
+                        layer_name="GroupNorm",
+                        group_label="num_groups",
+                        custom_detail=(
+                            f"num_features ({self.num_features}) must be divisible by "
+                            f"num_groups ({raw_ng})."
+                        ),
+                    )
+                )
+            )
             self.num_groups = ng
             self.group_size = self.num_features // ng
 
@@ -893,9 +951,16 @@ class GroupNorm(Module):
                 b_raw = promoted[2]
 
         if arr.ndim == 0 or arr.shape[-1] != self.num_features:
-            raise ValueError(
-                f"GroupNorm input channel dimension ({arr.shape[-1] if arr.ndim > 0 else 'scalar'}) "
-                f"does not match num_features ({self.num_features})."
+            raise_flax_domain_error(
+                ShapeDimensionDomainFault(
+                    operation="GroupNorm",
+                    expected=f"(..., {self.num_features})",
+                    actual_shape=arr.shape,
+                    detail=(
+                        f"GroupNorm input channel dimension ({arr.shape[-1] if arr.ndim > 0 else 'scalar'}) "
+                        f"does not match num_features ({self.num_features})."
+                    ),
+                )
             )
         _assert_feature_dim(arr, -1, self.num_features)
         orig_shape = arr.shape
@@ -1174,10 +1239,10 @@ class SpectralNorm(Module):
             ValueError: If ``n_steps < 1`` or ``error_on_non_matrix=True`` on a 1D parameter.
         """
         super().__init__()
-        if n_steps < 1:
-            raise ValueError(f"n_steps must be >= 1, got {n_steps}.")
+        self.n_steps = int(
+            raise_flax_boundary(validate_positive_steps(n_steps, layer_name="SpectralNorm"))
+        )
         self.layer_instance = self.register_child("layer_instance", layer_instance)
-        self.n_steps = int(n_steps)
         self.epsilon = float(epsilon)
         self.dtype = dtype
         self.param_dtype = param_dtype
@@ -1188,7 +1253,14 @@ class SpectralNorm(Module):
         if kernel_var is not None:
             k_arr = ensure_array(kernel_var.value, dtype=param_dtype)
             if k_arr.ndim < 2 and self.error_on_non_matrix:
-                raise ValueError("SpectralNorm requires a weight tensor with ndim >= 2.")
+                raise_flax_domain_error(
+                    ShapeDimensionDomainFault(
+                        operation="SpectralNorm",
+                        expected="ndim >= 2",
+                        actual_shape=k_arr.shape,
+                        detail="SpectralNorm requires a weight tensor with ndim >= 2.",
+                    )
+                )
             rows = int(k_arr.shape[0]) if k_arr.ndim >= 1 else 1
             cols = 1
             for d in k_arr.shape[1:]:

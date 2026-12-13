@@ -15,6 +15,11 @@ from zero_jax import nn as jnn
 from zero_jax import numpy as jnp
 from zero_jax import random as jrandom
 
+from zero_flax._errors import (
+    HyperparameterDomainFault,
+    ShapeDimensionDomainFault,
+    raise_flax_domain_error,
+)
 from zero_flax.nnx.linear import LinearGeneral
 from zero_flax.nnx.module import Module
 from zero_flax.nnx.normalization import LayerNorm
@@ -339,18 +344,34 @@ class MultiHeadAttention(Module):
         self.in_features = int(in_features)
         resolved_qkv = self.in_features if qkv_features is None else int(qkv_features)
         if resolved_qkv <= 0 or resolved_qkv % self.num_heads != 0:
-            raise ValueError(
-                f"qkv_features ({resolved_qkv}) must be a positive multiple of "
-                f"num_heads ({self.num_heads})."
+            raise_flax_domain_error(
+                HyperparameterDomainFault(
+                    layer_name="MultiHeadAttention",
+                    param_name="qkv_features",
+                    actual_repr=repr(resolved_qkv),
+                    constraint=f"positive multiple of num_heads ({self.num_heads})",
+                    detail=(
+                        f"qkv_features ({resolved_qkv}) must be a positive multiple of "
+                        f"num_heads ({self.num_heads})."
+                    ),
+                )
             )
         self.qkv_features = resolved_qkv
         self.out_features = self.in_features if out_features is None else int(out_features)
         self.in_kv_features = self.in_features if in_kv_features is None else int(in_kv_features)
         self.num_kv_heads = int(num_kv_heads) if num_kv_heads is not None else self.num_heads
         if self.num_kv_heads <= 0 or self.num_heads % self.num_kv_heads != 0:
-            raise ValueError(
-                f"num_heads ({self.num_heads}) must be divisible by "
-                f"num_kv_heads ({self.num_kv_heads})."
+            raise_flax_domain_error(
+                HyperparameterDomainFault(
+                    layer_name="MultiHeadAttention",
+                    param_name="num_kv_heads",
+                    actual_repr=repr(self.num_kv_heads),
+                    constraint=f"positive divisor of num_heads ({self.num_heads})",
+                    detail=(
+                        f"num_heads ({self.num_heads}) must be divisible by "
+                        f"num_kv_heads ({self.num_kv_heads})."
+                    ),
+                )
             )
         self.head_dim = self.qkv_features // self.num_heads
 
@@ -499,9 +520,16 @@ class MultiHeadAttention(Module):
                 dimension does not match ``self.in_features``.
         """
         if len(input_shape) < 2 or int(input_shape[-1]) != self.in_features:
-            raise ValueError(
-                f"init_cache expects input_shape (*batch, max_length, {self.in_features}), "
-                f"got {tuple(input_shape)}."
+            raise_flax_domain_error(
+                ShapeDimensionDomainFault(
+                    operation="MultiHeadAttention.init_cache",
+                    expected=f"(*batch, max_length, {self.in_features})",
+                    actual_shape=tuple(int(d) for d in input_shape),
+                    detail=(
+                        f"init_cache expects input_shape (*batch, max_length, {self.in_features}), "
+                        f"got {tuple(input_shape)}."
+                    ),
+                )
             )
         cache_shape = (*tuple(int(d) for d in input_shape[:-1]), self.num_kv_heads, self.head_dim)
         self.cached_key = self.register_variable(
@@ -547,22 +575,44 @@ class MultiHeadAttention(Module):
                 ``init_cache()`` has been called, or if the decoding cache overflows ``max_length``.
         """
         if inputs_q is None:
-            raise ValueError("MultiHeadAttention requires a non-None inputs_q tensor.")
+            raise_flax_domain_error(
+                ShapeDimensionDomainFault(
+                    operation="MultiHeadAttention",
+                    expected="non-None inputs_q",
+                    actual_shape=(),
+                    detail="MultiHeadAttention requires a non-None inputs_q tensor.",
+                )
+            )
         q_in = ensure_array(inputs_q)
         k_in = q_in if inputs_k is None else ensure_array(inputs_k)
         v_in = k_in if inputs_v is None else ensure_array(inputs_v)
 
         if q_in.ndim == 0 or q_in.shape[-1] != self.in_features:
-            raise ValueError(
-                f"Expected inputs_q with last dimension {self.in_features}, got shape {q_in.shape}."
+            raise_flax_domain_error(
+                ShapeDimensionDomainFault(
+                    operation="MultiHeadAttention",
+                    expected=f"(..., {self.in_features})",
+                    actual_shape=q_in.shape,
+                    detail=f"Expected inputs_q with last dimension {self.in_features}, got shape {q_in.shape}.",
+                )
             )
         if k_in.ndim == 0 or k_in.shape[-1] != self.in_kv_features:
-            raise ValueError(
-                f"Expected inputs_k with last dimension {self.in_kv_features}, got shape {k_in.shape}."
+            raise_flax_domain_error(
+                ShapeDimensionDomainFault(
+                    operation="MultiHeadAttention",
+                    expected=f"(..., {self.in_kv_features})",
+                    actual_shape=k_in.shape,
+                    detail=f"Expected inputs_k with last dimension {self.in_kv_features}, got shape {k_in.shape}.",
+                )
             )
         if v_in.ndim == 0 or v_in.shape[-1] != self.in_kv_features:
-            raise ValueError(
-                f"Expected inputs_v with last dimension {self.in_kv_features}, got shape {v_in.shape}."
+            raise_flax_domain_error(
+                ShapeDimensionDomainFault(
+                    operation="MultiHeadAttention",
+                    expected=f"(..., {self.in_kv_features})",
+                    actual_shape=v_in.shape,
+                    detail=f"Expected inputs_v with last dimension {self.in_kv_features}, got shape {v_in.shape}.",
+                )
             )
         _assert_axis_dim(q_in, -1, self.in_features)
         _assert_axis_dim(k_in, -1, self.in_kv_features)
@@ -592,17 +642,29 @@ class MultiHeadAttention(Module):
         do_decode = bool(decode if decode is not None else self.decode)
         if do_decode:
             if self.cached_key is None or self.cached_value is None or self.cache_index is None:
-                raise ValueError(
-                    "Autoregressive decode=True requires init_cache() to be called before __call__."
+                raise_flax_domain_error(
+                    ShapeDimensionDomainFault(
+                        operation="MultiHeadAttention.decode",
+                        expected="initialized cache",
+                        actual_shape=(),
+                        detail="Autoregressive decode=True requires init_cache() to be called before __call__.",
+                    )
                 )
             cur_idx = int(self.cache_index.value)
             step_len = k_proj.shape[-3]
             max_len = self.cached_key.value.shape[-3]
             after_idx = cur_idx + step_len
             if after_idx > max_len:
-                raise ValueError(
-                    f"Autoregressive decoding cache overflow: cache_index ({cur_idx}) + "
-                    f"step_len ({step_len}) exceeds max_len ({max_len})."
+                raise_flax_domain_error(
+                    ShapeDimensionDomainFault(
+                        operation="MultiHeadAttention.decode",
+                        expected=f"cache_index + step_len <= {max_len}",
+                        actual_shape=k_proj.shape,
+                        detail=(
+                            f"Autoregressive decoding cache overflow: cache_index ({cur_idx}) + "
+                            f"step_len ({step_len}) exceeds max_len ({max_len})."
+                        ),
+                    )
                 )
             cur_k_cache = ensure_array(self.cached_key.value)
             cur_v_cache = ensure_array(self.cached_value.value)
@@ -727,8 +789,14 @@ class RoPE(Module):
         if embedding_size is not None:
             emb_sz = int(embedding_size)
             if emb_sz <= 0 or emb_sz % 2 != 0:
-                raise ValueError(
-                    f"RoPE embedding_size must be a positive even integer, got {embedding_size}."
+                raise_flax_domain_error(
+                    HyperparameterDomainFault(
+                        layer_name="RoPE",
+                        param_name="embedding_size",
+                        actual_repr=repr(embedding_size),
+                        constraint="positive even integer",
+                        detail=f"RoPE embedding_size must be a positive even integer, got {embedding_size}.",
+                    )
                 )
             self.embedding_size = emb_sz
         else:
@@ -761,9 +829,16 @@ class RoPE(Module):
         if x.ndim < 2:
             return x
         if self.embedding_size is not None and x.shape[-1] < self.embedding_size:
-            raise ValueError(
-                f"RoPE input last dimension ({x.shape[-1]}) is smaller than "
-                f"embedding_size ({self.embedding_size})."
+            raise_flax_domain_error(
+                ShapeDimensionDomainFault(
+                    operation="RoPE",
+                    expected=f"last_dim >= {self.embedding_size}",
+                    actual_shape=x.shape,
+                    detail=(
+                        f"RoPE input last dimension ({x.shape[-1]}) is smaller than "
+                        f"embedding_size ({self.embedding_size})."
+                    ),
+                )
             )
         _assert_axis_dim(x, -1, x.shape[-1])
         feat_dim = self.embedding_size if self.embedding_size is not None else x.shape[-1]

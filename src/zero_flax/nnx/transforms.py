@@ -10,11 +10,10 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Mapping, Sequence
-from typing import Optional, Protocol, Tuple, Union
+from typing import Optional, Protocol, Tuple, TypeAlias, TypeGuard, Union
 
 import zero_jax
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
-from typing_extensions import TypeAlias, TypeGuard
 from zero_jax import ad_checkpoint as jad_checkpoint
 from zero_jax import lax as jlax
 from zero_jax import numpy as jnp
@@ -23,6 +22,7 @@ from zero_jax._types import VariadicCallable
 from zero_jax.sharding import Sharding
 from zero_jax.stages import Lowered, Traced
 
+from zero_flax._errors import TransformTargetDomainFault, raise_flax_domain_error
 from zero_flax.nnx.filterlib import FilterLiteral, to_predicate
 from zero_flax.nnx.module import Module, merge, split
 from zero_flax.nnx.rnglib import Rngs, RngStream
@@ -254,10 +254,17 @@ def _instantiate_target(
         if len(resolved_args) == 0 and len(resolved_kwargs) == 0:
             req_count, _ = _count_required_positional_params(target)
             if req_count > 0:
-                raise TypeError(
-                    f"Module class {target!r} requires {req_count} positional initialization "
-                    f"argument(s); pass module_init_args or module_init_kwargs, or pass an "
-                    f"already-instantiated Module."
+                raise_flax_domain_error(
+                    TransformTargetDomainFault(
+                        transform_name="Transform",
+                        target_repr=repr(target),
+                        detail=(
+                            f"Module class {target!r} requires {req_count} positional initialization "
+                            f"argument(s); pass module_init_args or module_init_kwargs, or pass an "
+                            f"already-instantiated Module."
+                        ),
+                        is_type_error=True,
+                    )
                 )
             return target()
         return target(*resolved_args, **resolved_kwargs)
@@ -344,13 +351,28 @@ def _call_wrapped(
         TypeError: If ``instance`` is not callable or returns a ``Module`` instead of tensor output.
     """
     if not _is_callable_target(instance):
-        raise TypeError(f"Wrapped transformation target {instance!r} is not callable.")
+        raise_flax_domain_error(
+            TransformTargetDomainFault(
+                transform_name="Transform",
+                target_repr=repr(instance),
+                detail=f"Wrapped transformation target {instance!r} is not callable.",
+                is_type_error=True,
+            )
+        )
     raw_res = instance(*args, **kwargs)
     if isinstance(raw_res, tuple):
         return tuple(_coerce_carry_struct(item) for item in raw_res)
     if isinstance(raw_res, Module):
-        raise TypeError(
-            f"Wrapped transformation target {instance!r} returned a Module instead of an ArrayLike."
+        raise_flax_domain_error(
+            TransformTargetDomainFault(
+                transform_name="Transform",
+                target_repr=repr(instance),
+                detail=(
+                    f"Wrapped transformation target {instance!r} returned a Module "
+                    f"instead of an ArrayLike."
+                ),
+                is_type_error=True,
+            )
         )
     return ensure_array(raw_res)
 
@@ -900,21 +922,32 @@ class Vmap(Module):
         if not self.variable_axes:
             return None
         pred_axes = [(to_predicate(flt), int(ax)) for flt, ax in self.variable_axes.items()]
-        axes_state = State()
-        for key, entry in state.items():
-            cur_path = prefix + (key,)
-            if isinstance(entry, State):
-                sub_axes = self._build_state_axes(entry, cur_path)
-                if sub_axes is not None:
-                    axes_state[key] = sub_axes
-            else:
-                matched_ax: Optional[int] = None
-                for pred, ax_val in pred_axes:
-                    if pred(cur_path, entry):
-                        matched_ax = ax_val
-                        break
-                axes_state[key] = matched_ax
-        return axes_state
+
+        def _populate(sub_state: State, cur_prefix: Tuple[str, ...]) -> State:
+            """Recursively populate axis specifications for ``sub_state``.
+
+            Args:
+                sub_state: Current nested ``State`` mapping.
+                cur_prefix: Tuple of string path keys leading to ``sub_state``.
+
+            Returns:
+                Parallel ``State`` mapping keys to matched integer axes or ``None``.
+            """
+            axes_state = State()
+            for key, entry in sub_state.items():
+                cur_path = cur_prefix + (key,)
+                if isinstance(entry, State):
+                    axes_state[key] = _populate(entry, cur_path)
+                else:
+                    matched_ax: Optional[int] = None
+                    for pred, ax_val in pred_axes:
+                        if pred(cur_path, entry):
+                            matched_ax = ax_val
+                            break
+                    axes_state[key] = matched_ax
+            return axes_state
+
+        return _populate(state, prefix)
 
     def __call__(self, *args: ArrayLike, **kwargs: ArrayLike) -> TransformOutput:
         """Vectorize execution of ``self.wrapped_module`` across ``in_axes`` using ``zero_jax.vmap``.
@@ -936,15 +969,23 @@ class Vmap(Module):
         arg_axes = [self._resolve_arg_axis(i) for i in range(len(arr_args))]
 
         batch_len: Optional[int] = self.axis_size
-        for arr_a, ax_a in zip(arr_args, arg_axes):
+        for arr_a, ax_a in zip(arr_args, arg_axes, strict=False):
             if ax_a is not None and arr_a.ndim > 0:
                 norm_ax = ax_a if ax_a >= 0 else arr_a.ndim + ax_a
                 dim_sz = arr_a.shape[norm_ax]
                 if batch_len is None:
                     batch_len = dim_sz
                 elif dim_sz != batch_len:
-                    raise ValueError(
-                        f"Vmap got inconsistent batch axis sizes: expected {batch_len}, got {dim_sz}."
+                    raise_flax_domain_error(
+                        TransformTargetDomainFault(
+                            transform_name="Vmap",
+                            target_repr=str(dim_sz),
+                            detail=(
+                                f"Vmap got inconsistent batch axis sizes: expected {batch_len}, "
+                                f"got {dim_sz}."
+                            ),
+                            is_type_error=False,
+                        )
                     )
         if batch_len is None:
             return _call_wrapped(self.wrapped_module, *args, **kwargs)
@@ -997,7 +1038,7 @@ class Vmap(Module):
         step_results: list[TransformOutput] = []
         for idx in range(batch_len):
             step_args: list[ArrayLike] = []
-            for arr_a, ax_a in zip(arr_args, arg_axes):
+            for arr_a, ax_a in zip(arr_args, arg_axes, strict=False):
                 if ax_a is not None and arr_a.ndim > 0:
                     step_args.append(_slice_along_axis(arr_a, ax_a, idx))
                 else:
@@ -1357,7 +1398,7 @@ class Pmap(Module):
         """
         from zero_chex import assert_devices_available
 
-        assert_devices_available(1, devtype="cpu")
+        assert_devices_available(1, devtype="cpu", not_less_than=True)
 
         if len(args) == 0 and self.axis_size is None:
             return _call_wrapped(self.wrapped_module, **kwargs)
@@ -1371,8 +1412,16 @@ class Pmap(Module):
                 if num_devices is None:
                     num_devices = dim_sz
                 elif dim_sz != num_devices:
-                    raise ValueError(
-                        f"Pmap got inconsistent device axis sizes: expected {num_devices}, got {dim_sz}."
+                    raise_flax_domain_error(
+                        TransformTargetDomainFault(
+                            transform_name="Pmap",
+                            target_repr=str(dim_sz),
+                            detail=(
+                                f"Pmap got inconsistent device axis sizes: expected {num_devices}, "
+                                f"got {dim_sz}."
+                            ),
+                            is_type_error=False,
+                        )
                     )
         if num_devices is None:
             return _call_wrapped(self.wrapped_module, *args, **kwargs)

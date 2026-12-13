@@ -8,9 +8,7 @@ and `Module` hierarchies without dynamic reflection or `Any`.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Optional, Tuple, Union
-
-from typing_extensions import TypeAlias
+from typing import Optional, Tuple, TypeAlias, Union
 
 from zero_flax.nnx.variables import AnyVariable, VariableBase, VariableValue
 from zero_flax.types import ArrayLike, JaxArray
