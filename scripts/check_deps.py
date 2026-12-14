@@ -3,11 +3,11 @@
 This script enforces:
 1. Runtime source files in `src/zero_flax/` import strictly Python standard library
    modules plus packages explicitly declared in `requirements.txt` (`ml_switcheroo_ir`,
-   `ml_switcheroo_compiler`, `zero_jax`, `zero_chex`, `zero_grain`, `zero_optax`,
+   `ml_switcheroo_compiler`, `zero_jax`, `zero_chex`, `zero_optax`,
    `zero_orbax`, and `zero_flax`).
 2. Test-only dependencies (`ml_ecosystem_snapshots`, `pydantic`, `cdd`, `pytest`,
    `numpy`) are permitted in `scripts/` and `tests/` and forbidden in `src/zero_flax/`.
-3. Unused upstream packages (`ml_switcheroo`) are actively rejected across `src/`,
+3. Unused upstream packages (`ml_switcheroo`, `zero_grain`) are actively rejected across `src/`,
    `scripts/`, and `tests/`.
 4. Every package declared in `requirements.txt` has at least one active import in
    `src/zero_flax/` ("Only depend if you use them").
@@ -30,7 +30,6 @@ ALLOWED_RUNTIME_3RD_PARTY: frozenset[str] = frozenset(
         "ml_switcheroo_compiler",
         "zero_jax",
         "zero_chex",
-        "zero_grain",
         "zero_optax",
         "zero_orbax",
         "zero_flax",
@@ -48,7 +47,7 @@ ALLOWED_TEST_AND_SCRIPT_3RD_PARTY: frozenset[str] = ALLOWED_RUNTIME_3RD_PARTY | 
     }
 )
 
-FORBIDDEN_EVERYWHERE: frozenset[str] = frozenset({"ml_switcheroo"})
+FORBIDDEN_EVERYWHERE: frozenset[str] = frozenset({"ml_switcheroo", "zero_grain"})
 
 DIST_TO_IMPORT_NAME: dict[str, str] = {
     "ml-switcheroo-ir": "ml_switcheroo_ir",
@@ -57,7 +56,6 @@ DIST_TO_IMPORT_NAME: dict[str, str] = {
     "ml-switcheroo": "ml_switcheroo",
     "zero-jax": "zero_jax",
     "zero-chex": "zero_chex",
-    "zero-grain": "zero_grain",
     "zero-optax": "zero_optax",
     "zero-orbax": "zero_orbax",
     "pydantic": "pydantic",

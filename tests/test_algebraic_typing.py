@@ -4,8 +4,8 @@ Covers all 14 `ZeroFlaxDomainError` variants, exhaustive `fold_zero_flax_error`
 catamorphisms, `Eq` / `Pretty` / `HashableWitness` / `Monoid` witnesses, validated
 `NewType` smart constructors, `ZERO_FLAX_DIALECT_CONTRACT` law verification,
 `FrozenTensorArchive` binary state codecs, cumulative `ProvenGraph` pipelines,
-and end-to-end multi-`zero-*` (`zero-jax`, `zero-chex`, `zero-optax`, `zero-orbax`,
-`zero-grain`) training and checkpoint verification.
+and end-to-end multi-`zero-*` (`zero-jax`, `zero-chex`, `zero-optax`, `zero-orbax`)
+training and checkpoint verification.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pytest
 import zero_chex
-import zero_grain as grain
 import zero_jax
 import zero_optax
 import zero_orbax.checkpoint as ocp
@@ -109,8 +108,115 @@ from zero_flax._algebra import (
     verify_zero_flax_dialect_contract,
 )
 from zero_flax.core import FrozenDict
+from zero_flax.nnx.state import CheckpointStateDict, GrainIteratorProtocol
 from zero_flax.nnx.variables import BatchStat, Param, RngKey, VariableBase
-from zero_flax.types import GrainBatchAdapter, ensure_array
+from zero_flax.types import ArrayLike, GrainBatchAdapter, GrainRecordProtocol, ensure_array
+
+
+class _AlgebraRecord:
+    """Structural record helper implementing ``GrainRecordProtocol`` for algebraic bridge tests.
+
+    Attributes:
+        _metadata: Dictionary storing record index metadata.
+        _data: Feature-target payload mapping.
+    """
+
+    _metadata: dict[str, int]
+    _data: Mapping[str, ArrayLike]
+
+    def __init__(self, index: int, data: Mapping[str, ArrayLike]) -> None:
+        """Initialize an ``_AlgebraRecord`` helper.
+
+        Args:
+            index: Zero-based record index.
+            data: Record payload mapping.
+        """
+        self._metadata = {"index": index}
+        self._data = data
+
+    @property
+    def metadata(self) -> dict[str, int]:
+        """Return record metadata dictionary.
+
+        Returns:
+            Dictionary containing ``"index"``.
+        """
+        return self._metadata
+
+    @property
+    def data(self) -> Mapping[str, ArrayLike]:
+        """Return record payload mapping.
+
+        Returns:
+            Record ``data`` mapping.
+        """
+        return self._data
+
+
+class _AlgebraCheckpointIterator:
+    """Structural iterator helper implementing ``GrainIteratorType`` for checkpoint tests.
+
+    Attributes:
+        _items: Sequence of mapping records.
+        _cursor: Current zero-based cursor offset.
+    """
+
+    _items: list[Mapping[str, ArrayLike]]
+    _cursor: int
+
+    def __init__(self, items: list[Mapping[str, ArrayLike]]) -> None:
+        """Initialize the structural checkpointable iterator.
+
+        Args:
+            items: List of mapping records to yield.
+        """
+        self._items = items
+        self._cursor = 0
+
+    def __iter__(self) -> _AlgebraCheckpointIterator:
+        """Return ``self`` as an iterator.
+
+        Returns:
+            This ``_AlgebraCheckpointIterator`` instance.
+        """
+        return self
+
+    def __next__(self) -> Mapping[str, ArrayLike]:
+        """Yield the next record mapping and advance ``_cursor``.
+
+        Returns:
+            Next record mapping.
+
+        Raises:
+            StopIteration: When all items have been consumed.
+        """
+        if self._cursor >= len(self._items):
+            raise StopIteration
+        item = self._items[self._cursor]
+        self._cursor += 1
+        return item
+
+    def get_state(self) -> CheckpointStateDict:
+        """Serialize the iterator cursor into a ``CheckpointStateDict``.
+
+        Returns:
+            Iterator checkpoint state dictionary.
+        """
+        return {
+            "version": 1,
+            "last_seen_indices": {"0": self._cursor - 1},
+            "last_worker_index": 0,
+            "worker_count": 0,
+        }
+
+    def set_state(self, state: CheckpointStateDict) -> None:
+        """Restore the iterator cursor from ``state``.
+
+        Args:
+            state: Checkpoint state dictionary produced by ``get_state()``.
+        """
+        indices = state.get("last_seen_indices", {})
+        self._cursor = int(indices.get("0", -1)) + 1
 
 
 def test_public_api_does_not_leak_internal_algebra() -> None:
@@ -520,7 +626,7 @@ def test_proven_graph_pipeline_and_frozen_graph() -> None:
 
 
 def test_multi_zero_grain_chex_jax_optax_orbax_bridge(tmp_path: Path) -> None:
-    """Verify execute_checked_grain_train_step and GrainBatchAdapter across all five sibling zero-* libs.
+    """Verify execute_checked_grain_train_step and GrainBatchAdapter across sibling zero-* libs.
 
     Args:
         tmp_path: Temporary pytest directory fixture.
@@ -535,6 +641,29 @@ def test_multi_zero_grain_chex_jax_optax_orbax_bridge(tmp_path: Path) -> None:
     assert len(batches) == 1
     assert batches[0][0].shape == (2, 2)
     assert batches[0][1].shape == (2, 1)
+
+    single_batches = adapter.iter_feature_target_batches(
+        [{"x": [1.0, 2.0], "y": [3.0]}, {"x": [4.0, 5.0], "y": [6.0]}],
+        batch_size=1,
+    )
+    assert len(single_batches) == 2
+
+    rec = _AlgebraRecord(index=0, data={"x": [1.0, 2.0], "y": [3.0]})
+    assert isinstance(rec, GrainRecordProtocol)
+    assert rec.metadata["index"] == 0
+    rx, ry = adapter.to_feature_target_pair(rec)
+    assert rx.shape == (2,) and ry.shape == (1,)
+
+    it = _AlgebraCheckpointIterator([{"x": [1.0, 2.0], "y": [3.0]}])
+    assert isinstance(it, GrainIteratorProtocol)
+    assert iter(it) is it
+    first_item = next(it)
+    assert "x" in first_item
+    saved_it_state = it.get_state()
+    with pytest.raises(StopIteration):
+        _ = next(it)
+    it.set_state(saved_it_state)
+    assert it.get_state() == saved_it_state
 
     with pytest.raises(KeyError):
         adapter.to_feature_target_pair({"x": [1.0, 2.0]})
@@ -560,4 +689,4 @@ def test_multi_zero_grain_chex_jax_optax_orbax_bridge(tmp_path: Path) -> None:
     assert isinstance(step_res, Ok)
     zero_chex.assert_trees_all_finite(step_res.value)
     assert int(jnp.asarray(opt.step.value).item()) == 2
-    assert grain is not None and zero_jax is not None and ocp is not None
+    assert zero_jax is not None and ocp is not None

@@ -1288,26 +1288,29 @@ class GrainBatchAdapter:
         records: Sequence[Mapping[str, ArrayLike]],
         batch_size: int = 1,
     ) -> list[Tuple[JaxArray, JaxArray]]:
-        """Stream ``records`` through ``zero_grain.MapDataset`` and extract ``(x, y)`` ``JaxArray`` pairs.
+        """Batch ``records`` into stacked ``(x, y)`` ``JaxArray`` pairs.
 
         Args:
             records: Sequence of mapping records containing ``self.feature_key`` and ``self.target_key``.
-            batch_size: Positive batch size passed to ``zero_grain.MapDataset.batch``.
+            batch_size: Positive batch size used to chunk ``records``.
 
         Returns:
-            List of ``(x_batch, y_batch)`` ``JaxArray`` tuples produced by ``zero_grain``.
+            List of ``(x_batch, y_batch)`` ``JaxArray`` tuples.
         """
-        import zero_grain as grain
-
         if not records:
             return []
         array_records: list[dict[str, JaxArray]] = [
             {str(k): ensure_array(v, dtype=self.dtype) for k, v in rec.items()} for rec in records
         ]
-        ds: grain.MapDataset[BatchInput] = grain.MapDataset.source(array_records).batch(
-            batch_size=max(1, int(batch_size))
-        )
-        return [self.to_feature_target_pair(raw_batch) for raw_batch in ds]
+        step = max(1, int(batch_size))
+        batches: list[Tuple[JaxArray, JaxArray]] = []
+        for idx in range(0, len(array_records), step):
+            chunk = array_records[idx : idx + step]
+            raw_batch: dict[str, ArrayLike] = {
+                k: jnp.stack([rec[k] for rec in chunk], axis=0) for k in chunk[0]
+            }
+            batches.append(self.to_feature_target_pair(raw_batch))
+        return batches
 
     def to_array_dict(
         self,

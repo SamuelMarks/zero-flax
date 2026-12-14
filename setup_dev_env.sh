@@ -15,7 +15,7 @@ import sys
 if sys.version_info < (3, 10):
     raise SystemExit(1)
 import interrogate, ml_ecosystem_snapshots, ml_switcheroo_compiler, ml_switcheroo_ir, mypy, pydantic, pytest
-import zero_chex, zero_grain, zero_jax, zero_optax, zero_orbax
+import zero_chex, zero_jax, zero_optax, zero_orbax
 ' >/dev/null 2>&1 || return 1
   [ -x "$venv_dir/bin/ruff" ] || command -v ruff >/dev/null 2>&1 || return 1
   touch "$venv_dir/.ready_v01212" 2>/dev/null || true
@@ -72,7 +72,7 @@ if [ "${1:-}" = "--exec" ]; then
 fi
 
 echo "Setting up local editable environment..."
-pip uninstall -y ml-switcheroo >/dev/null 2>&1 || true
+pip uninstall -y zero-grain ml-switcheroo >/dev/null 2>&1 || true
 grep -v '^ml-ecosystem-snapshots' "$REPO_ROOT/requirements-dev.txt" | pip install -r /dev/stdin
 pip install --ignore-requires-python --no-deps \
   "griffelib @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffelib" \

@@ -914,18 +914,18 @@ def save_state(
     optimizer: Optional[Optimizer[M_opt]] = None,
     dataloader_iterator: Optional[GrainIteratorType] = None,
 ) -> bool:
-    """Save an ``nnx.State`` (and optional ``Optimizer`` and ``zero_grain`` iterator) to ``directory``.
+    """Save an ``nnx.State`` (and optional ``Optimizer`` and dataloader iterator) to ``directory``.
 
     When ``optimizer`` or ``dataloader_iterator`` is provided, uses
-    ``zero_orbax.checkpoint.CompositeCheckpointHandler`` and ``zero_grain.checkpoint.register_with_orbax``
-    to persist a composite training checkpoint; otherwise uses ``PyTreeCheckpointer``.
+    ``zero_orbax.checkpoint.CompositeCheckpointHandler`` to persist a composite
+    training checkpoint; otherwise uses ``PyTreeCheckpointer``.
 
     Args:
         directory: Target local path or virtual URI (e.g., ``"memory://ckpt"``).
         state: ``State`` container to serialize.
         force: Whether to overwrite an existing checkpoint directory. Defaults to ``True``.
         optimizer: Optional ``nnx.Optimizer`` whose ``state_dict()`` should be saved alongside ``state``.
-        dataloader_iterator: Optional ``zero_grain`` ``DataLoaderIterator`` or ``DatasetIterator`` to checkpoint.
+        dataloader_iterator: Optional checkpointable iterator implementing ``GrainIteratorProtocol``.
 
     Returns:
         ``True`` when the checkpoint has been committed.
@@ -954,9 +954,6 @@ def save_state(
     if optimizer is not None:
         composite_items["optimizer"] = optimizer.state_dict()
     if dataloader_iterator is not None:
-        from zero_grain.checkpoint import register_with_orbax
-
-        _ = register_with_orbax(item_name="dataloader")
         composite_items["dataloader"] = dataloader_iterator
 
     comp_handler = ocp.CompositeCheckpointHandler(*composite_items.keys())
@@ -971,7 +968,7 @@ def restore_state(
     optimizer: Optional[Optimizer[M_opt]] = None,
     dataloader_iterator: Optional[GrainIteratorType] = None,
 ) -> State:
-    """Restore an ``nnx.State`` (and optional ``Optimizer`` and ``zero_grain`` iterator) from ``directory``.
+    """Restore an ``nnx.State`` (and optional ``Optimizer`` and dataloader iterator) from ``directory``.
 
     Validates structural and shape equality against ``target`` via ``zero_chex`` when
     ``target`` is provided.
@@ -980,7 +977,7 @@ def restore_state(
         directory: Source local path or virtual URI (e.g., ``"memory://ckpt"``).
         target: Optional reference ``State`` template to guide restoration.
         optimizer: Optional ``nnx.Optimizer`` to restore in-place from a composite checkpoint.
-        dataloader_iterator: Optional ``zero_grain`` iterator to restore in-place from a composite checkpoint.
+        dataloader_iterator: Optional checkpointable iterator to restore in-place from a composite checkpoint.
 
     Returns:
         Restored ``State`` instance.
@@ -999,9 +996,6 @@ def restore_state(
         if optimizer is not None:
             composite_restore["optimizer"] = optimizer.state_dict()
         if dataloader_iterator is not None:
-            from zero_grain.checkpoint import register_with_orbax
-
-            _ = register_with_orbax(item_name="dataloader")
             composite_restore["dataloader"] = dataloader_iterator
 
         comp_handler = ocp.CompositeCheckpointHandler(*composite_restore.keys())

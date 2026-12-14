@@ -138,8 +138,6 @@ module = [
     "zero_jax.*",
     "zero_chex",
     "zero_chex.*",
-    "zero_grain",
-    "zero_grain.*",
     "zero_optax",
     "zero_optax.*",
     "zero_orbax",

@@ -169,19 +169,22 @@ def test_check_deps_script(tmp_path: Path) -> None:
         NL.join(
             [
                 "import zero_chex",
-                "import zero_grain",
                 "import zero_optax",
                 "import zero_orbax",
                 "import zero_jax",
                 "from zero_chex import assert_shape",
+                "from zero_optax import adam",
                 "from zero_optax import adamw",
                 "from zero_orbax import checkpoint",
-                "from zero_grain import DataLoader",
             ]
         ),
         encoding="utf-8",
     )
     assert check_deps.main([str(good_cross_imp)]) == 0
+
+    bad_grain = tmp_path / "bad_grain.py"
+    bad_grain.write_text("import zero_grain" + NL, encoding="utf-8")
+    assert check_deps.main([str(bad_grain)]) == 1
 
     bad_switcheroo = tmp_path / "bad_switcheroo.py"
     bad_switcheroo.write_text("import ml_switcheroo" + NL, encoding="utf-8")
@@ -606,7 +609,6 @@ def test_version_packaging_and_ci_contracts() -> None:
     expected_zero_wheels: tuple[str, ...] = (
         "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl",
         "zero-chex @ https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl",
-        "zero-grain @ https://github.com/SamuelMarks/zero-grain/releases/download/v0.2.16.dev20260112/zero_grain-0.2.16.dev20260112-py3-none-any.whl",
         "zero-optax @ https://github.com/SamuelMarks/zero-optax/releases/download/v0.2.9/zero_optax-0.2.9-py3-none-any.whl",
         "zero-orbax @ https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.12/zero_orbax-0.12.12-py3-none-any.whl",
     )
@@ -616,6 +618,7 @@ def test_version_packaging_and_ci_contracts() -> None:
     unused_zero_packages: frozenset[str] = frozenset(
         {
             "zero-flax",
+            "zero-grain",
             "zero-keras",
             "zero-mlx",
             "zero-pax",

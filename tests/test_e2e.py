@@ -1,20 +1,170 @@
-"""End-to-end 5-repository ecosystem training, gradient, and checkpoint recovery tests for zero-flax."""
+"""End-to-end multi-repository ecosystem training, gradient, and checkpoint recovery tests for zero-flax."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
 import zero_chex
-import zero_grain as grain
 import zero_optax
 import zero_orbax.checkpoint as ocp
 from zero_jax import numpy as jnp
 from zero_jax.nn import initializers
 
 from zero_flax.nnx import Dense, Jit, Module, Optimizer, Param, State, Vmap
-from zero_flax.types import ArrayLike, JaxArray, ensure_array
+from zero_flax.nnx.state import CheckpointStateDict, GrainIteratorProtocol
+from zero_flax.types import ArrayLike, GrainRecordProtocol, JaxArray, ensure_array
+
+
+class _TestRecord:
+    """Lightweight structural test record implementing ``GrainRecordProtocol``.
+
+    Attributes:
+        _metadata: Integer record index metadata dictionary.
+        _data: Record payload mapping feature/target names to ``ArrayLike`` values.
+    """
+
+    _metadata: dict[str, int]
+    _data: Mapping[str, ArrayLike]
+
+    def __init__(self, index: int, data: Mapping[str, ArrayLike]) -> None:
+        """Initialize a ``_TestRecord`` with index metadata and payload mapping.
+
+        Args:
+            index: Zero-based record index.
+            data: Mapping payload for the record.
+        """
+        self._metadata = {"index": index}
+        self._data = data
+
+    @property
+    def metadata(self) -> dict[str, int]:
+        """Return the record metadata dictionary.
+
+        Returns:
+            Dictionary containing ``"index"``.
+        """
+        return self._metadata
+
+    @property
+    def data(self) -> Mapping[str, ArrayLike]:
+        """Return the underlying record payload mapping.
+
+        Returns:
+            Record ``data`` mapping.
+        """
+        return self._data
+
+
+class _TestBatchIterator:
+    """Checkpointable batch iterator implementing ``GrainIteratorType``.
+
+    Attributes:
+        _batches: Pre-batched sequence of ``dict[str, JaxArray]`` payloads.
+        _index: Current cursor offset into ``_batches``.
+    """
+
+    _batches: list[dict[str, JaxArray]]
+    _index: int
+
+    def __init__(self, batches: list[dict[str, JaxArray]]) -> None:
+        """Initialize the iterator at cursor index zero.
+
+        Args:
+            batches: Pre-stacked batch dictionaries to yield.
+        """
+        self._batches = batches
+        self._index = 0
+
+    def __iter__(self) -> _TestBatchIterator:
+        """Return ``self`` as an iterator.
+
+        Returns:
+            This ``_TestBatchIterator`` instance.
+        """
+        return self
+
+    def __next__(self) -> dict[str, JaxArray]:
+        """Return the next batch dictionary and advance the cursor.
+
+        Returns:
+            Next ``dict[str, JaxArray]`` batch.
+
+        Raises:
+            StopIteration: When all batches have been consumed.
+        """
+        if self._index >= len(self._batches):
+            raise StopIteration
+        batch = self._batches[self._index]
+        self._index += 1
+        return batch
+
+    def get_state(self) -> CheckpointStateDict:
+        """Return a serializable ``CheckpointStateDict`` capturing the cursor offset.
+
+        Returns:
+            Iterator checkpoint state dictionary.
+        """
+        return {
+            "version": 1,
+            "last_seen_indices": {"0": self._index - 1},
+            "last_worker_index": 0,
+            "worker_count": 0,
+        }
+
+    def set_state(self, state: CheckpointStateDict) -> None:
+        """Restore the iterator cursor in-place from ``state``.
+
+        Args:
+            state: Checkpoint state dictionary produced by ``get_state()``.
+        """
+        indices = state.get("last_seen_indices", {})
+        self._index = int(indices.get("0", -1)) + 1
+
+
+class _TestBatchLoader:
+    """In-memory batch loader producing fresh ``_TestBatchIterator`` cursors.
+
+    Attributes:
+        _batches: Pre-stacked ``dict[str, JaxArray]`` batches across epochs.
+    """
+
+    _batches: list[dict[str, JaxArray]]
+
+    def __init__(
+        self,
+        records: Sequence[Mapping[str, ArrayLike]],
+        batch_size: int = 2,
+        num_epochs: int = 1,
+    ) -> None:
+        """Stack ``records`` across ``num_epochs`` into fixed-size ``JaxArray`` batches.
+
+        Args:
+            records: Source sequence of feature/target mapping records.
+            batch_size: Number of records per batch. Defaults to ``2``.
+            num_epochs: Number of epochs to repeat ``records``. Defaults to ``1``.
+        """
+        expanded: list[Mapping[str, ArrayLike]] = []
+        for _ in range(num_epochs):
+            expanded.extend(records)
+        batches: list[dict[str, JaxArray]] = []
+        for start in range(0, len(expanded) - batch_size + 1, batch_size):
+            chunk = expanded[start : start + batch_size]
+            stacked: dict[str, JaxArray] = {
+                key: ensure_array(jnp.stack([ensure_array(rec[key]) for rec in chunk], axis=0))
+                for key in chunk[0]
+            }
+            batches.append(stacked)
+        self._batches = batches
+
+    def __iter__(self) -> _TestBatchIterator:
+        """Create a fresh ``_TestBatchIterator`` starting at batch zero.
+
+        Returns:
+            Fresh ``_TestBatchIterator`` over ``self._batches``.
+        """
+        return _TestBatchIterator(self._batches)
 
 
 class MLP(Module):
@@ -251,12 +401,12 @@ def test_mlp_training() -> None:
 
 
 def test_full_five_repo_ecosystem_e2e_pipeline(tmp_path: Path) -> None:
-    """Verify the full 5-repository pipeline: zero-grain -> zero-flax -> zero-optax -> zero-chex -> zero-orbax.
+    """Verify the full ecosystem pipeline: batch iterator -> zero-flax -> zero-optax -> zero-chex -> zero-orbax.
 
     Args:
         tmp_path: Pytest temporary directory fixture for checkpoint storage.
     """
-    raw_records: list[dict[str, list[float]]] = [
+    raw_records: list[Mapping[str, ArrayLike]] = [
         {"x": [1.0, 0.5], "y": [2.0]},
         {"x": [0.5, 1.5], "y": [3.0]},
         {"x": [2.0, 1.0], "y": [4.0]},
@@ -266,20 +416,10 @@ def test_full_five_repo_ecosystem_e2e_pipeline(tmp_path: Path) -> None:
         {"x": [2.0, 0.5], "y": [3.0]},
         {"x": [0.5, 2.0], "y": [3.5]},
     ]
-    source = grain.InMemoryDataSource(raw_records)
-    sampler = grain.IndexSampler(
-        num_records=len(source),
-        num_epochs=3,
-        shard_options=grain.NoSharding(),
-        shuffle=False,
-        seed=0,
-    )
-    loader = grain.DataLoader(
-        data_source=source,
-        sampler=sampler,
-        operations=[grain.Batch(batch_size=2, drop_remainder=True)],
-    )
+    loader = _TestBatchLoader(raw_records, batch_size=2, num_epochs=3)
     data_iter = iter(loader)
+    assert isinstance(data_iter, GrainIteratorProtocol)
+    assert iter(data_iter) is data_iter
 
     model = MLP()
     jit_model = Jit(model)
@@ -303,7 +443,7 @@ def test_full_five_repo_ecosystem_e2e_pipeline(tmp_path: Path) -> None:
         checkpointers={
             "model": ocp.StandardCheckpointer(),
             "opt": ocp.PyTreeCheckpointer(),
-            "data": ocp.Checkpointer(grain.PyGrainCheckpointHandler()),
+            "data": ocp.Checkpointer(ocp.PyGrainCheckpointHandler()),
         },
         options=options,
     )
@@ -387,7 +527,7 @@ def test_full_five_repo_ecosystem_e2e_pipeline(tmp_path: Path) -> None:
 def test_six_repo_shard_rngs_jit_vmap_remat_grad_optax_chex_composite_orbax(
     tmp_path: Path,
 ) -> None:
-    """Verify 6-repo pipeline: Grain ShardByJaxProcess + Rngs -> Jit/Vmap/Remat + value_and_grad -> Optax -> Chex -> composite save_state/restore_state.
+    """Verify full pipeline: Rngs + structural records -> Jit/Vmap/Remat + value_and_grad -> Optax -> Chex -> composite save_state/restore_state.
 
     Args:
         tmp_path: Pytest temporary directory fixture for composite checkpoint storage.
@@ -406,30 +546,22 @@ def test_six_repo_shard_rngs_jit_vmap_remat_grad_optax_chex_composite_orbax(
     assert sorted(rngs.permutation([10, 20, 30])) == [10, 20, 30]
 
     records = [
-        grain.Record(grain.RecordMetadata(index=i), {"x": [float(i + 1), 0.5], "y": [float(i + 2)]})
-        for i in range(6)
+        _TestRecord(index=i, data={"x": [float(i + 1), 0.5], "y": [float(i + 2)]}) for i in range(6)
     ]
+    assert isinstance(records[0], GrainRecordProtocol)
+    assert records[0].metadata == {"index": 0}
     adapter = GrainBatchAdapter(feature_key="x", target_key="y", dtype="float32")
     rec_x, rec_y = adapter.to_feature_target_pair(records[0])
     assert rec_x.shape == (2,) and rec_y.shape == (1,)
     assert adapter.to_array(records[0]).shape == (2,)
     assert "x" in adapter.to_array_dict(records[0])
 
-    raw_rows: list[dict[str, list[float]]] = [
+    raw_rows: list[Mapping[str, ArrayLike]] = [
         {"x": [float(i + 1), 0.5], "y": [float(i + 2)]} for i in range(8)
     ]
-    sampler = grain.IndexSampler(
-        num_records=len(raw_rows),
-        num_epochs=2,
-        shard_options=grain.ShardByJaxProcess(drop_remainder=True),
-        shuffle=True,
-        seed=rngs.integers(1, 1000),
-    )
-    loader = grain.DataLoader(
-        data_source=grain.InMemoryDataSource(raw_rows),
-        sampler=sampler,
-        operations=[grain.Batch(batch_size=2, drop_remainder=True)],
-    )
+    perm_indices = rngs.permutation(len(raw_rows))
+    shuffled_rows: list[Mapping[str, ArrayLike]] = [raw_rows[idx] for idx in perm_indices]
+    loader = _TestBatchLoader(shuffled_rows, batch_size=2, num_epochs=2)
     data_iter = iter(loader)
 
     model = MLP()
@@ -592,10 +724,7 @@ def test_scan_and_rnn_lstm_gru_lax_scan_clip_orbax_roundtrip(tmp_path: Path) -> 
     zero_chex.assert_trees_all_close(restored_gru.state(), gru_cell.state())
 
     dl_only_dir = tmp_path / "dl_only_ckpt"
-    simple_loader = grain.DataLoader(
-        data_source=grain.InMemoryDataSource([{"x": [1.0]}]),
-        sampler=grain.IndexSampler(num_records=1, num_epochs=1, shard_options=grain.NoSharding()),
-    )
+    simple_loader = _TestBatchLoader([{"x": [1.0]}], batch_size=1, num_epochs=1)
     dl_iter = iter(simple_loader)
     assert save_state(dl_only_dir, gru_cell.state(), force=False, dataloader_iterator=dl_iter)
     dl_iter_restore = iter(simple_loader)

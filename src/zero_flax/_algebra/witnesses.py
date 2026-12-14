@@ -6,7 +6,7 @@ and `Filter` (`STATE_MERGE_MONOID`, `FROZEN_DICT_MONOID`, `FILTER_ALL_MONOID`,
 cumulative covariant `ProvenGraph` IR verification (`AcyclicSortedPhase` ->
 `AcyclicAndSchemaPhase` -> `AcyclicSchemaShardingPhase`), and a pure functional
 end-to-end training & checkpointing witness integrating `zero-jax`, `zero-chex`,
-`zero-optax`, `zero-orbax`, and `zero-grain`.
+`zero-optax`, and `zero-orbax`.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import zero_chex
-import zero_grain as grain
 import zero_jax
 import zero_optax
 import zero_orbax.checkpoint as ocp
@@ -72,6 +71,7 @@ from zero_flax.nnx.linear import Linear
 from zero_flax.nnx.module import merge as nnx_merge
 from zero_flax.nnx.module import split as nnx_split
 from zero_flax.nnx.state import (
+    CheckpointStateDict,
     LeafStateEntry,
     Optimizer,
     State,
@@ -81,7 +81,7 @@ from zero_flax.nnx.state import (
 )
 from zero_flax.nnx.state import merge as state_merge
 from zero_flax.nnx.variables import Param, Variable, VariableBase, VariableValue
-from zero_flax.types import GrainBatchAdapter, JaxArray, ensure_array
+from zero_flax.types import ArrayLike, GrainBatchAdapter, JaxArray, ensure_array
 
 STATE_MERGE_MONOID: Monoid[State] = Monoid(
     empty=State,
@@ -472,25 +472,79 @@ def thaw_flax_graph(frozen: FrozenLogicalGraph) -> LogicalGraph:
     return thaw_graph(frozen)
 
 
+class _CheckpointableBatchIterator:
+    """Lightweight checkpointable batch cursor implementing ``GrainIteratorType``.
+
+    Attributes:
+        _batches: Sequence of ``(x_batch, y_batch)`` ``JaxArray`` pairs.
+        _index: Current zero-based batch cursor offset.
+    """
+
+    _batches: Sequence[tuple[JaxArray, JaxArray]]
+    _index: int
+
+    def __init__(self, batches: Sequence[tuple[JaxArray, JaxArray]]) -> None:
+        """Initialize the batch cursor over ``batches``.
+
+        Args:
+            batches: Non-empty sequence of ``(x_batch, y_batch)`` ``JaxArray`` pairs.
+        """
+        self._batches = batches
+        self._index = 0
+
+    def next_batch(self) -> tuple[JaxArray, JaxArray]:
+        """Advance the cursor by one step and return the current ``(x_batch, y_batch)`` pair.
+
+        Returns:
+            Pair ``(x_batch, y_batch)`` of ``JaxArray`` tensors.
+        """
+        batch = self._batches[self._index]
+        self._index += 1
+        return batch
+
+    def get_state(self) -> CheckpointStateDict:
+        """Serialize the current cursor position into a ``CheckpointStateDict``.
+
+        Returns:
+            Serializable ``CheckpointStateDict`` recording the last seen index.
+        """
+        return {
+            "version": 1,
+            "last_seen_indices": {"0": self._index - 1},
+            "last_worker_index": 0,
+            "worker_count": 0,
+        }
+
+    def set_state(self, state: CheckpointStateDict) -> None:
+        """Restore the cursor position in-place from ``state``.
+
+        Args:
+            state: ``CheckpointStateDict`` previously emitted by ``get_state()``.
+        """
+        indices = state.get("last_seen_indices", {})
+        self._index = int(indices.get("0", -1)) + 1
+
+
 def execute_checked_grain_train_step(
     model: Linear,
     optimizer: Optimizer[Linear],
     records: Sequence[Mapping[str, Sequence[float]]],
     checkpoint_dir: str | Path | None = None,
 ) -> Result[ZeroFlaxDomainError, JaxArray]:
-    """Execute a verified end-to-end training step uniting ``zero-{grain,chex,jax,optax,orbax}``.
+    """Execute a verified end-to-end training step uniting ``zero-{chex,jax,optax,orbax}``.
 
-    Streams ``records`` through ``zero_grain.MapDataset.source(...).batch(...)``, extracts
-    ``(x, y)`` via ``GrainBatchAdapter``, validates tensor ranks and finiteness with
-    ``zero_chex``, differentiates mean-squared error with ``zero_jax.value_and_grad`` and
-    ``zero_optax.losses.squared_error``, applies ``nnx.Optimizer`` updates, and optionally
-    round-trips a composite checkpoint through ``zero_orbax`` and ``zero_grain``.
+    Batches ``records`` through ``GrainBatchAdapter.iter_feature_target_batches``,
+    validates tensor ranks and finiteness with ``zero_chex``, differentiates
+    mean-squared error with ``zero_jax.value_and_grad`` and
+    ``zero_optax.losses.squared_error``, applies ``nnx.Optimizer`` updates, and
+    optionally round-trips a composite checkpoint (including dataloader cursor
+    state) through ``zero_orbax``.
 
     Args:
         model: ``zero_flax.nnx.Linear`` model to update.
         optimizer: ``zero_flax.nnx.Optimizer`` wrapping ``model`` and a ``zero_optax`` transform.
         records: Non-empty sequence of ``{"x": ..., "y": ...}`` feature-target records.
-        checkpoint_dir: Optional checkpoint directory for atomic ``zero_orbax`` + ``zero_grain``
+        checkpoint_dir: Optional checkpoint directory for atomic ``zero_orbax``
             composite save/restore verification.
 
     Returns:
@@ -512,21 +566,20 @@ def execute_checked_grain_train_step(
             )
         )
 
-    concrete_records: list[dict[str, JaxArray]] = [
+    concrete_records: list[Mapping[str, ArrayLike]] = [
         {
             "x": ensure_array(list(rec["x"]), dtype="float32"),
             "y": ensure_array(list(rec["y"]), dtype="float32"),
         }
         for rec in records
     ]
-    dataset: grain.MapDataset[dict[str, JaxArray]] = grain.MapDataset.source(concrete_records)
-    batched_ds: grain.BatchDataset[dict[str, JaxArray]] = dataset.batch(
-        batch_size=len(concrete_records)
-    )
-    iterator = iter(batched_ds)
-    raw_batch = next(iterator)
     adapter = GrainBatchAdapter(feature_key="x", target_key="y", dtype="float32")
-    bx, by = adapter.to_feature_target_pair(raw_batch)
+    batches = adapter.iter_feature_target_batches(
+        concrete_records,
+        batch_size=len(concrete_records),
+    )
+    iterator = _CheckpointableBatchIterator(batches)
+    bx, by = iterator.next_batch()
 
     if bx.ndim != 2 or bx.shape[-1] != model.in_features:
         return Err(
