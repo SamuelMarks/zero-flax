@@ -47,7 +47,7 @@ repos:
         name: Check 3rd-Party Dependencies
         entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec ./setup_dev_env.sh --exec python3 scripts/check_deps.py'
         language: system
-        files: ^(requirements\.txt|src/.*\.py|scripts/.*\.py|tests/.*\.py)$
+        files: ^(requirements.*\.txt|pyproject\.toml|src/.*\.py|scripts/.*\.py|tests/.*\.py)$
         pass_filenames: false
 
       - id: check-api-compliance

@@ -43,7 +43,8 @@ _bootstrap_cache_venv() {
   else
     python3 -m venv "$cache_venv"
     "$cache_venv/bin/pip" install --quiet --upgrade pip
-    "$cache_venv/bin/pip" install --quiet -r "$REPO_ROOT/requirements-test.txt"
+    grep -v '^ml-ecosystem-snapshots' "$REPO_ROOT/requirements-dev.txt" | "$cache_venv/bin/pip" install --quiet -r /dev/stdin
+    grep '^ml-ecosystem-snapshots' "$REPO_ROOT/requirements-dev.txt" | "$cache_venv/bin/pip" install --quiet --no-deps -r /dev/stdin
   fi
 }
 
@@ -68,14 +69,12 @@ fi
 
 echo "Setting up local editable environment..."
 pip uninstall -y ml-switcheroo >/dev/null 2>&1 || true
-pip install -r "$REPO_ROOT/requirements-test.txt"
-pip install --no-deps \
-  "git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffelib" \
-  "git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffecli" \
-  "git+https://github.com/SamuelMarks/griffe.git@rest" || true
-pip install --no-deps "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl"
-pip install "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.9/ml_switcheroo_ir-0.0.9-py3-none-any.whl"
-pip install "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.4/ml_switcheroo_compiler-0.0.4-py3-none-any.whl"
+grep -v '^ml-ecosystem-snapshots' "$REPO_ROOT/requirements-dev.txt" | pip install -r /dev/stdin
+pip install --ignore-requires-python --no-deps \
+  "griffelib @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffelib" \
+  "griffecli @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffecli" \
+  "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest" || true
+grep '^ml-ecosystem-snapshots' "$REPO_ROOT/requirements-dev.txt" | pip install --no-deps -r /dev/stdin
 pip install --no-deps -e "$REPO_ROOT/../zero-jax"
 pip install --no-deps -e "$REPO_ROOT/../zero-chex"
 pip install --no-deps -e "$REPO_ROOT/../zero-grain"

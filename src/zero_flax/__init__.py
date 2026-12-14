@@ -15,7 +15,7 @@ from zero_flax import core as core
 from zero_flax import nnx as nnx
 from zero_flax import types as types
 
-__version__ = "0.8.5"
+__version__ = "0.12.12"
 
 
 def enable_eager_mode(enabled: bool = True) -> None:

@@ -7,8 +7,9 @@ from pathlib import Path
 from types import ModuleType as object_free_module
 
 from ml_ecosystem_snapshots.proofs import EnvelopeAndHydratedPhase, ProvenSnapshot
-from ml_switcheroo_ir import Err, Result
+from ml_switcheroo_ir import Err, Ok, Result
 
+import zero_flax
 from scripts import (
     check_compiler_tests,
     check_compliance,
@@ -577,3 +578,34 @@ def test_update_badges_script(tmp_path: Path) -> None:
 
     update_badges.update_readme(str(tmp_path / "nonexistent_readme.md"))
     assert update_badges.main([]) == 0
+
+
+def test_version_packaging_and_ci_contracts() -> None:
+    """Verify package version matches Flax snapshot, dynamic Hatch config, and singular CI release workflow."""
+    cert_res = check_compliance.certify_flax_snapshot_result()
+    assert isinstance(cert_res, Ok)
+    assert zero_flax.__version__ == "0.12.12"
+    assert zero_flax.__version__ == cert_res.value.version
+
+    pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
+    for line in pyproject_text.splitlines():
+        assert not line.strip().startswith("version =")
+    assert 'dynamic = ["version", "dependencies", "optional-dependencies"]' in pyproject_text
+    assert "[tool.hatch.version]" in pyproject_text
+    assert 'path = "src/zero_flax/__init__.py"' in pyproject_text
+    assert 'files = ["requirements.txt"]' in pyproject_text
+    assert 'dev = ["requirements-dev.txt"]' in pyproject_text
+    assert 'test = ["requirements-test.txt"]' in pyproject_text
+
+    for req_name in ("requirements.txt", "requirements-dev.txt", "requirements-test.txt"):
+        req_path = Path(req_name)
+        assert req_path.is_file()
+        assert len(check_deps.parse_manifest_distributions(req_path)) > 0
+
+    workflows = sorted(p.name for p in Path(".github/workflows").glob("*.yml"))
+    assert workflows == ["ci.yml"]
+    ci_text = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert '"v*"' in ci_text
+    assert "startsWith(github.ref, 'refs/tags/v')" in ci_text
+    assert "dist/*-py3-none-any.whl" in ci_text
+    assert "softprops/action-gh-release" in ci_text
