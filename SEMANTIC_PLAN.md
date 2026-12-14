@@ -2,7 +2,7 @@
 
 This document outlines the exhaustive checklist for implementing true mathematical and semantic behavior for the `zero-flax` API surface against `ml-ecosystem-snapshots` v0.0.9 (`flax_nnx_v0.12.12.json`).
 
-Note: `grain`, `chex`, `orbax`, and `optax` are **not** replicated here; they are implemented in their dedicated sibling repositories (`../zero-grain`, `../zero-chex`, `../zero-orbax`, and `../zero-optax`).
+Note: `grain`, `chex`, `orbax`, and `optax` are **not** replicated here; they are consumed from their dedicated sibling release packages (`zero-grain`, `zero-chex`, `zero-orbax`, and `zero-optax`).
 
 Each checklist item requires:
 1. Replacing any mock/stub implementation with actual mathematical logic using `ml-switcheroo-compiler` and `zero-jax` (`jnp`, `lax`, etc.).

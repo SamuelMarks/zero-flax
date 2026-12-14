@@ -602,9 +602,42 @@ def test_version_packaging_and_ci_contracts() -> None:
         assert req_path.is_file()
         assert len(check_deps.parse_manifest_distributions(req_path)) > 0
 
+    runtime_req_text = Path("requirements.txt").read_text(encoding="utf-8")
+    expected_zero_wheels: tuple[str, ...] = (
+        "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl",
+        "zero-chex @ https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl",
+        "zero-grain @ https://github.com/SamuelMarks/zero-grain/releases/download/v0.2.16.dev20260112/zero_grain-0.2.16.dev20260112-py3-none-any.whl",
+        "zero-optax @ https://github.com/SamuelMarks/zero-optax/releases/download/v0.2.9/zero_optax-0.2.9-py3-none-any.whl",
+        "zero-orbax @ https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.12/zero_orbax-0.12.12-py3-none-any.whl",
+    )
+    for expected_wheel in expected_zero_wheels:
+        assert expected_wheel in runtime_req_text
+
+    unused_zero_packages: frozenset[str] = frozenset(
+        {
+            "zero-flax",
+            "zero-keras",
+            "zero-mlx",
+            "zero-pax",
+            "zero-pytorch",
+            "zero-tensorflow",
+        }
+    )
+    for req_name in ("requirements.txt", "requirements-dev.txt", "requirements-test.txt"):
+        req_file_text = Path(req_name).read_text(encoding="utf-8")
+        assert "git+https://github.com/SamuelMarks/zero-" not in req_file_text
+        declared_dists = set(check_deps.parse_manifest_distributions(Path(req_name)))
+        assert declared_dists.isdisjoint(unused_zero_packages)
+
+    setup_script_text = Path("setup_dev_env.sh").read_text(encoding="utf-8")
+    assert "../zero-" not in pyproject_text
+    assert "../zero-" not in setup_script_text
+
     workflows = sorted(p.name for p in Path(".github/workflows").glob("*.yml"))
     assert workflows == ["ci.yml"]
     ci_text = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "../zero-" not in ci_text
+    assert "Checkout zero-" not in ci_text
     assert '"v*"' in ci_text
     assert "startsWith(github.ref, 'refs/tags/v')" in ci_text
     assert "dist/*-py3-none-any.whl" in ci_text

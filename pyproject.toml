@@ -62,11 +62,6 @@ convention = "google"
 pythonpath = [
     ".",
     "src",
-    "../zero-chex/src",
-    "../zero-grain/src",
-    "../zero-optax/src",
-    "../zero-orbax/src",
-    "../zero-jax/src",
 ]
 addopts = "--cov=src/zero_flax --cov=scripts --cov-branch --cov-report=term-missing --cov-fail-under=100"
 
@@ -102,10 +97,6 @@ exclude = ["build", "dist", ".git", ".venv"]
 python_version = "3.10"
 mypy_path = [
     "src",
-    "../zero-chex/src",
-    "../zero-grain/src",
-    "../zero-optax/src",
-    "../zero-orbax/src",
 ]
 files = ["src", "scripts", "tests"]
 plugins = ["pydantic.mypy"]
