@@ -97,7 +97,7 @@ class RngStream(Module):
         """
         current_count = int(self.count.value)
         self.count.value = current_count + 1
-        folded: JaxArray = jrandom.fold_in(self.key.value, current_count)
+        folded: JaxArray = jrandom.fold_in(self.key.value, [current_count])
         return folded
 
     def fork(self, split: Optional[Union[int, Sequence[int]]] = None) -> JaxArray:
@@ -283,7 +283,7 @@ class Rngs(Module):
         raw_key = stream()
         if name not in self._streams and name != "default":
             tag_hash = _collection_tag_hash(name)
-            folded_tag: JaxArray = jrandom.fold_in(raw_key, tag_hash)
+            folded_tag: JaxArray = jrandom.fold_in(raw_key, [tag_hash])
             return folded_tag
         return raw_key
 
@@ -417,9 +417,9 @@ def resolve_rng_key(
     base = _to_prng_key(rngs)
     tag_hash = _collection_tag_hash(collection)
     if tag_hash != 0:
-        base = jrandom.fold_in(base, tag_hash)
+        base = jrandom.fold_in(base, [tag_hash])
     if fold_index > 0:
-        folded: JaxArray = jrandom.fold_in(base, fold_index)
+        folded: JaxArray = jrandom.fold_in(base, [fold_index])
         return folded
     return base
 

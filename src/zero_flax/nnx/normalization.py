@@ -10,10 +10,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Optional, Tuple, Union
 
+from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
 from zero_jax import lax
 from zero_jax import numpy as jnp
 from zero_jax import random as jrandom
 
+from zero_flax._ad_ops import ad_broadcast, is_ad_tracing
 from zero_flax._errors import (
     HyperparameterDomainFault,
     ShapeDimensionDomainFault,
@@ -103,6 +105,18 @@ def _assert_feature_dim(
     assert_trees_all_finite(tensor)
 
 
+def _is_proxy_jax_array(arr: JaxArray) -> bool:
+    """Return ``True`` when ``arr`` wraps a symbolic AoT ``ProxyTensor``.
+
+    Args:
+        arr: Candidate ``JaxArray`` instance.
+
+    Returns:
+        ``True`` if ``arr._tensor.data`` is a ``ProxyTensor``, else ``False``.
+    """
+    return isinstance(arr._tensor.data, ProxyTensor)
+
+
 def _aggregate_moments_across_devices(
     mean: JaxArray,
     var: JaxArray,
@@ -178,12 +192,13 @@ def _compute_moments(
     if mask is None:
         mean: JaxArray = jnp.mean(arr, axis=red_axes, keepdims=keepdims)
         if subtract_mean:
-            if use_fast_variance:
+            if use_fast_variance and not is_ad_tracing():
                 mean_sq: JaxArray = jnp.mean(arr * arr, axis=red_axes, keepdims=keepdims)
                 var: JaxArray = jnp.maximum(0.0, mean_sq - mean * mean)
             else:
-                mean_kd = mean if keepdims else _expand_axes(mean, red_axes)
-                diff = arr - mean_kd
+                is_leading_red = tuple(sorted(red_axes)) == tuple(range(len(red_axes)))
+                mean_kd = mean if (keepdims or is_leading_red) else _expand_axes(mean, red_axes)
+                diff = arr - ad_broadcast(mean_kd, arr.shape)
                 var = jnp.mean(diff * diff, axis=red_axes, keepdims=keepdims)
         else:
             var = jnp.mean(arr * arr, axis=red_axes, keepdims=keepdims)
@@ -398,27 +413,27 @@ class BatchNorm(Module):
                 axis_name=self.axis_name,
                 axis_index_groups=self.axis_index_groups,
             )
-            if self.subtract_mean:
-                self.mean.value = (
-                    self.momentum * ensure_array(self.mean.value) + (1.0 - self.momentum) * mean_val
-                )
-            self.var.value = (
-                self.momentum * ensure_array(self.var.value) + (1.0 - self.momentum) * var_val
-            )
+            cur_mean = ensure_array(self.mean.value)
+            cur_var = ensure_array(self.var.value)
+            next_var = self.momentum * cur_var + (1.0 - self.momentum) * var_val
+            if not _is_proxy_jax_array(next_var) or _is_proxy_jax_array(cur_var):
+                if self.subtract_mean:
+                    self.mean.value = self.momentum * cur_mean + (1.0 - self.momentum) * mean_val
+                self.var.value = next_var
 
-        bcast_shape = [1] * arr.ndim
-        bcast_shape[feat_axis] = arr.shape[feat_axis]
-        mean_b = jnp.reshape(mean_val, tuple(bcast_shape)) if arr.ndim > 1 else mean_val
-        var_b = jnp.reshape(var_val, tuple(bcast_shape)) if arr.ndim > 1 else var_val
-        centered = (arr - mean_b) if self.subtract_mean else arr
-        normed: JaxArray = centered / jnp.sqrt(var_b + self.epsilon)
+        is_trailing_feat = feat_axis == arr.ndim - 1 or arr.ndim <= 1
+        mean_b = mean_val if is_trailing_feat else _expand_axes(mean_val + 0.0, reduction_axes)
+        var_b = var_val if is_trailing_feat else _expand_axes(var_val + 0.0, reduction_axes)
+        centered = (arr - ad_broadcast(mean_b, arr.shape)) if self.subtract_mean else arr
+        denom = ad_broadcast(ensure_array(jnp.sqrt(var_b + self.epsilon)), arr.shape)
+        normed: JaxArray = centered / denom
 
         if s_raw is not None:
-            s_b = jnp.reshape(s_raw, tuple(bcast_shape)) if arr.ndim > 1 else s_raw
-            normed = normed * s_b
+            s_b = s_raw if is_trailing_feat else _expand_axes(s_raw + 0.0, reduction_axes)
+            normed = normed * ad_broadcast(s_b, arr.shape)
         if b_raw is not None:
-            b_b = jnp.reshape(b_raw, tuple(bcast_shape)) if arr.ndim > 1 else b_raw
-            normed = normed + b_b
+            b_b = b_raw if is_trailing_feat else _expand_axes(b_raw + 0.0, reduction_axes)
+            normed = normed + ad_broadcast(b_b, arr.shape)
         return normed
 
 
@@ -581,21 +596,35 @@ class LayerNorm(Module):
             axis_name=self.axis_name,
             axis_index_groups=self.axis_index_groups,
         )
-        normed: JaxArray = (arr - mean) / jnp.sqrt(var + self.epsilon)
+        ln_denom = ad_broadcast(ensure_array(jnp.sqrt(var + self.epsilon)), arr.shape)
+        normed: JaxArray = (arr - ad_broadcast(mean, arr.shape)) / ln_denom
 
         feat_axes = _normalize_axes(self.feature_axes, arr.ndim)
         for ax, exp_dim in zip(feat_axes, self.feature_shape, strict=False):
             _assert_feature_dim(arr, ax, exp_dim)
-        bcast_shape = [1] * arr.ndim
-        for ax in feat_axes:
-            bcast_shape[ax] = arr.shape[ax]
+        non_feat_axes_list: list[int] = []
+        for idx_ax in range(arr.ndim):
+            if idx_ax not in feat_axes:
+                non_feat_axes_list.append(idx_ax)
+        non_feat_axes = tuple(non_feat_axes_list)
+
+        trailing_axes = tuple(range(arr.ndim - len(feat_axes), arr.ndim))
+        is_trailing = feat_axes == trailing_axes
 
         if s_raw is not None:
-            s_b = jnp.reshape(s_raw, tuple(bcast_shape)) if arr.ndim > 1 else s_raw
-            normed = normed * s_b
+            s_b = (
+                s_raw
+                if (is_trailing or not non_feat_axes)
+                else _expand_axes(s_raw + 0.0, non_feat_axes)
+            )
+            normed = normed * ad_broadcast(s_b, arr.shape)
         if b_raw is not None:
-            b_b = jnp.reshape(b_raw, tuple(bcast_shape)) if arr.ndim > 1 else b_raw
-            normed = normed + b_b
+            b_b = (
+                b_raw
+                if (is_trailing or not non_feat_axes)
+                else _expand_axes(b_raw + 0.0, non_feat_axes)
+            )
+            normed = normed + ad_broadcast(b_b, arr.shape)
         return normed
 
 
@@ -729,16 +758,24 @@ class RMSNorm(Module):
             axis_name=self.axis_name,
             axis_index_groups=self.axis_index_groups,
         )
-        normed: JaxArray = arr / jnp.sqrt(mean_sq + self.epsilon)
+        rms_denom = ad_broadcast(ensure_array(jnp.sqrt(mean_sq + self.epsilon)), arr.shape)
+        normed: JaxArray = arr / rms_denom
         if s_raw is not None:
             feat_axes = _normalize_axes(self.feature_axes, arr.ndim)
             for ax, exp_dim in zip(feat_axes, self.feature_shape, strict=False):
                 _assert_feature_dim(arr, ax, exp_dim)
-            bcast_shape = [1] * arr.ndim
-            for ax in feat_axes:
-                bcast_shape[ax] = arr.shape[ax]
-            s_b = jnp.reshape(s_raw, tuple(bcast_shape)) if arr.ndim > 1 else s_raw
-            normed = normed * s_b
+            non_feat_rms_list: list[int] = []
+            for idx_ax in range(arr.ndim):
+                if idx_ax not in feat_axes:
+                    non_feat_rms_list.append(idx_ax)
+            non_feat_rms = tuple(non_feat_rms_list)
+            trailing_rms = tuple(range(arr.ndim - len(feat_axes), arr.ndim))
+            s_b = (
+                s_raw
+                if (feat_axes == trailing_rms or not non_feat_rms)
+                else _expand_axes(s_raw + 0.0, non_feat_rms)
+            )
+            normed = normed * ad_broadcast(s_b, arr.shape)
         return normed
 
 
@@ -1303,7 +1340,8 @@ class SpectralNorm(Module):
             orig_k = ensure_array(kernel_var.value, dtype=self.dtype)
             rows = orig_k.shape[0]
             w_mat = jnp.reshape(orig_k, (rows, -1))
-            u_vec = ensure_array(self.u.value, dtype=self.dtype)
+            orig_u = ensure_array(self.u.value, dtype=self.dtype)
+            u_vec = orig_u
             v_vec = ensure_array(self.v.value, dtype=self.dtype)
             for _ in range(self.n_steps):
                 v_raw = jnp.dot(jnp.transpose(w_mat), u_vec)
@@ -1312,7 +1350,7 @@ class SpectralNorm(Module):
                 u_raw = jnp.dot(w_mat, v_vec)
                 u_norm = jnp.sqrt(jnp.sum(u_raw * u_raw) + self.epsilon)
                 u_vec = u_raw / u_norm
-            if do_update:
+            if do_update and (not _is_proxy_jax_array(u_vec) or _is_proxy_jax_array(orig_u)):
                 self.u.value = u_vec
                 self.v.value = v_vec
             sigma = jnp.sum(u_vec * jnp.dot(w_mat, v_vec))

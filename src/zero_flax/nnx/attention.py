@@ -7,14 +7,20 @@ parameter signatures and mathematical forward-pass execution.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
-from typing import Optional, Union
+from typing import Literal, Optional, Protocol, TypeAlias, Union
 
-from zero_jax import nn as jnn
+from zero_jax import lax as jlax
 from zero_jax import numpy as jnp
-from zero_jax import random as jrandom
 
+from zero_flax._ad_ops import (
+    ad_stack,
+    compute_rope_cos_sin,
+    is_ad_tracing,
+    is_proxy_jax_array,
+    rope_concat_last_axis,
+    sdpa_attention_core,
+)
 from zero_flax._errors import (
     HyperparameterDomainFault,
     ShapeDimensionDomainFault,
@@ -22,7 +28,7 @@ from zero_flax._errors import (
 )
 from zero_flax.nnx.linear import LinearGeneral
 from zero_flax.nnx.module import Module
-from zero_flax.nnx.normalization import LayerNorm
+from zero_flax.nnx.normalization import LayerNorm, RMSNorm
 from zero_flax.nnx.rnglib import Rngs, RngStream, resolve_rng_key
 from zero_flax.nnx.variables import Cache, Intermediate, Param
 from zero_flax.types import (
@@ -45,6 +51,131 @@ from zero_flax.types import (
     ones_init,
     sanitize_dtype_str,
 )
+
+
+class PairwiseMaskFnProtocol(Protocol):
+    """Protocol for binary pairwise mask comparison callables."""
+
+    def __call__(self, lhs: JaxArray, rhs: JaxArray) -> JaxArray:
+        """Compare broadcasted query and key mask tensors elementwise.
+
+        Args:
+            lhs: Expanded query mask tensor.
+            rhs: Expanded key mask tensor.
+
+        Returns:
+            Elementwise boolean or numeric comparison ``JaxArray``.
+        """
+
+
+class QKNormCallableProtocol(Protocol):
+    """Protocol for custom query/key normalization modules or callables."""
+
+    def __call__(self, x: ArrayLike) -> ArrayLike:
+        """Normalize projected query or key head activations.
+
+        Args:
+            x: Projected query or key tensor of shape ``(*batch, seq_len, num_heads, head_dim)``.
+
+        Returns:
+            Normalized tensor of identical shape.
+        """
+
+
+QKNormLayerType: TypeAlias = Union[LayerNorm, RMSNorm, QKNormCallableProtocol]
+QKNormKind: TypeAlias = Literal["layernorm", "rmsnorm"]
+
+
+def make_attention_mask(
+    query_input: ArrayLike,
+    key_input: ArrayLike,
+    pairwise_fn: Optional[PairwiseMaskFnProtocol] = None,
+    extra_batch_dims: int = 0,
+    dtype: DType = "bool",
+) -> JaxArray:
+    """Construct a broadcastable pairwise attention mask of shape ``(*batch, 1, ..., q_len, kv_len)``.
+
+    Args:
+        query_input: Query token/padding tensor of shape ``(*batch_dims, q_len)``.
+        key_input: Key token/padding tensor of shape ``(*batch_dims, kv_len)``.
+        pairwise_fn: Optional pairwise combiner (defaults to ``(q > 0) * (k > 0)``).
+        extra_batch_dims: Number of additional singleton broadcast axes inserted after batch dims.
+        dtype: Output mask data type. Defaults to ``"bool"``.
+
+    Returns:
+        Attention mask ``JaxArray`` of shape ``(*batch_dims, *(1,) * (1 + extra_batch_dims), q_len, kv_len)``.
+    """
+    q_arr = ensure_array(query_input)
+    k_arr = ensure_array(key_input)
+    q_exp = ensure_array(jnp.expand_dims(q_arr, axis=-1))
+    k_exp = ensure_array(jnp.expand_dims(k_arr, axis=-2))
+    if pairwise_fn is not None:
+        mask = pairwise_fn(q_exp, k_exp)
+    else:
+        q_pos = ensure_array((q_exp > 0).astype("int32"))
+        k_pos = ensure_array((k_exp > 0).astype("int32"))
+        mask = (q_pos * k_pos) > 0
+    insert_axis = max(0, mask.ndim - 2)
+    for _ in range(1 + max(0, int(extra_batch_dims))):
+        mask = ensure_array(jnp.expand_dims(mask, axis=insert_axis))
+    return ensure_array(mask.astype(dtype))
+
+
+def make_causal_mask(
+    x: ArrayLike,
+    extra_batch_dims: int = 0,
+    dtype: DType = "bool",
+) -> JaxArray:
+    """Construct a causal autoregressive attention mask for token sequence ``x``.
+
+    For ``x`` of shape ``(*batch_dims, seq_len)``, produces a lower-triangular mask of
+    shape ``(*batch_dims, *(1,) * (1 + extra_batch_dims), seq_len, seq_len)`` where position
+    ``i`` attends only to positions ``j <= i``.
+
+    Args:
+        x: Token or sequence tensor whose last axis is ``seq_len`` (or 3-D ``(B, T, D)``).
+        extra_batch_dims: Number of extra singleton dimensions inserted before ``(seq_len, seq_len)``.
+        dtype: Output mask data type. Defaults to ``"bool"``.
+
+    Returns:
+        Lower-triangular causal mask ``JaxArray``.
+    """
+    arr = ensure_array(x)
+    seq_len = arr.shape[-1] if arr.ndim > 0 else 1
+    batch_dims = arr.shape[:-1] if arr.ndim > 1 else ()
+    row_idx = ensure_array(jnp.expand_dims(jnp.arange(seq_len, dtype="int32"), axis=1))
+    col_idx = ensure_array(jnp.expand_dims(jnp.arange(seq_len, dtype="int32"), axis=0))
+    cur = ensure_array((col_idx <= row_idx).astype(dtype))
+    for _ in range(1 + max(0, int(extra_batch_dims))):
+        cur = ensure_array(jnp.expand_dims(cur, axis=0))
+    if batch_dims:
+        target_shape = (*batch_dims, *cur.shape)
+        cur = ensure_array(jnp.broadcast_to(cur, target_shape))
+    return cur
+
+
+def combine_masks(
+    *masks: Optional[ArrayLike],
+    dtype: DType = "bool",
+) -> Optional[JaxArray]:
+    """Combine multiple optional attention masks via logical conjunction.
+
+    Args:
+        *masks: Optional mask tensors broadcastable to a common attention mask shape.
+        dtype: Output mask data type. Defaults to ``"bool"``.
+
+    Returns:
+        Combined ``JaxArray`` mask cast to ``dtype``, or ``None`` if all inputs are ``None``.
+    """
+    acc: Optional[JaxArray] = None
+    for item in masks:
+        if item is None:
+            continue
+        m_bool = ensure_array(ensure_array(item).astype("bool"))
+        acc = m_bool if acc is None else ensure_array(jnp.logical_and(acc, m_bool))
+    if acc is None:
+        return None
+    return ensure_array(acc.astype(dtype))
 
 
 def _assert_axis_dim(tensor: JaxArray, axis: int, expected: int) -> None:
@@ -89,34 +220,19 @@ def _compute_attention_weights(
     Returns:
         Attention weight tensor of shape ``(*batch, num_heads, q_len, kv_len)``.
     """
-    head_dim = max(1, int(q_b.shape[-1]))
-    eff_scale = float(scale) if scale is not None else (1.0 / math.sqrt(float(head_dim)))
-    q_scaled = q_b * eff_scale
-
-    logits: JaxArray = jnp.einsum("...qhd,...khd->...hqk", q_scaled, k_b)
-    if bias is not None:
-        logits = logits + ensure_array(bias)
-    if is_causal:
-        q_len = int(q_b.shape[-3])
-        kv_len = int(k_b.shape[-3])
-        q_idx = jnp.reshape(jnp.arange(q_len), (q_len, 1))
-        k_idx = jnp.reshape(jnp.arange(kv_len), (1, kv_len))
-        causal_mask = k_idx <= q_idx
-        logits = jnp.where(causal_mask, logits, -1e9)
-    if mask is not None:
-        mask_arr = ensure_array(mask)
-        logits = jnp.where(mask_arr, logits, -1e9)
-
-    weights: JaxArray = jnn.softmax(logits, axis=-1)
-    if not deterministic and dropout_rate > 0.0:
-        keep_prob = 1.0 - float(dropout_rate)
-        rng = jrandom.PRNGKey(0) if dropout_rng is None else ensure_array(dropout_rng)
-        if broadcast_dropout and weights.ndim >= 3:
-            mask_shape = (1,) * (weights.ndim - 2) + (weights.shape[-2], weights.shape[-1])
-        else:
-            mask_shape = weights.shape
-        keep_mask = jrandom.bernoulli(rng, p=keep_prob, shape=mask_shape)
-        weights = jnp.where(keep_mask, weights / keep_prob, 0.0)
+    _, weights = sdpa_attention_core(
+        q_b,
+        k_b,
+        k_b,
+        scale=scale,
+        bias=bias,
+        mask=mask,
+        is_causal=is_causal,
+        broadcast_dropout=broadcast_dropout,
+        dropout_rng=dropout_rng,
+        dropout_rate=dropout_rate,
+        deterministic=deterministic,
+    )
     return weights
 
 
@@ -183,26 +299,36 @@ def dot_product_attention(
     num_kv_heads = k_b.shape[-2]
     if num_q_heads != num_kv_heads and num_kv_heads > 0 and num_q_heads % num_kv_heads == 0:
         repeats = num_q_heads // num_kv_heads
-        k_b = jnp.concatenate([k_b for _ in range(repeats)], axis=-2)
-        v_b = jnp.concatenate([v_b for _ in range(repeats)], axis=-2)
+        if is_ad_tracing():
+            k_heads: list[JaxArray] = []
+            v_heads: list[JaxArray] = []
+            for h_i in range(num_q_heads):
+                kv_i = h_i % num_kv_heads
+                k_heads.append(k_b[..., kv_i, :])
+                v_heads.append(v_b[..., kv_i, :])
+            k_b = ad_stack(k_heads, axis=k_b.ndim - 2)
+            v_b = ad_stack(v_heads, axis=v_b.ndim - 2)
+        else:
+            k_b = jnp.concatenate([k_b for _ in range(repeats)], axis=-2)
+            v_b = jnp.concatenate([v_b for _ in range(repeats)], axis=-2)
 
-    weights = _compute_attention_weights(
+    attended, weights = sdpa_attention_core(
         q_b,
         k_b,
+        v_b,
+        scale=scale,
         bias=bias,
         mask=mask,
+        is_causal=is_causal,
         broadcast_dropout=broadcast_dropout,
         dropout_rng=dropout_rng,
         dropout_rate=dropout_rate,
         deterministic=deterministic,
-        scale=scale,
-        is_causal=is_causal,
     )
     if module is not None:
         sown = weights[0] if squeeze_batch else weights
         module.register_variable("attention_weights", Intermediate(sown))
 
-    attended: JaxArray = jnp.einsum("...hqk,...khd->...qhd", weights, v_b)
     if squeeze_batch:
         return attended[0]
     return attended
@@ -244,17 +370,18 @@ class MultiHeadAttention(Module):
     attention_fn: AttentionFnT
     decode: Optional[bool]
     normalize_qk: bool
+    qk_norm_type: QKNormKind
     keep_rngs: bool
     rngs: Optional[Union[Rngs, RngStream]]
     query: LinearGeneral
     key: LinearGeneral
     value: LinearGeneral
     out: LinearGeneral
-    query_ln: Optional[LayerNorm]
-    key_ln: Optional[LayerNorm]
+    query_ln: Optional[QKNormLayerType]
+    key_ln: Optional[QKNormLayerType]
     cached_key: Optional[Cache[JaxArray]]
     cached_value: Optional[Cache[JaxArray]]
-    cache_index: Optional[Cache[int]]
+    cache_index: Optional[Cache[Union[int, JaxArray]]]
     attention_weights: Optional[Intermediate[JaxArray]]
 
     def __init__(
@@ -280,6 +407,9 @@ class MultiHeadAttention(Module):
         attention_fn: AttentionFnT = None,
         decode: Optional[bool] = None,
         normalize_qk: bool = False,
+        qk_norm_type: Union[QKNormKind, str] = "layernorm",
+        query_ln: Optional[QKNormLayerType] = None,
+        key_ln: Optional[QKNormLayerType] = None,
         qkv_promote_dtype: PromoteDtypeFn = default_promote_dtype,
         out_promote_dtype: PromoteDtypeFn = default_promote_dtype,
         ln_promote_dtype: PromoteDtypeFn = default_promote_dtype,
@@ -304,6 +434,7 @@ class MultiHeadAttention(Module):
             qkv_features: Total internal projection dimension across heads; defaults to ``in_features``.
             out_features: Output feature dimension; defaults to ``in_features``.
             in_kv_features: Input feature dimension for keys and values; defaults to ``in_features``.
+            num_kv_heads: Optional number of key/value heads (defaults to ``num_heads``).
             dtype: Computation data type.
             param_dtype: Parameter initialization data type.
             broadcast_dropout: Whether to broadcast attention dropout masks across batches.
@@ -317,10 +448,13 @@ class MultiHeadAttention(Module):
             use_bias: Whether Q/K/V and output projections include bias parameters.
             attention_fn: Attention computation callable (defaults to ``dot_product_attention``).
             decode: Whether to operate in autoregressive single-step decoding mode by default.
-            normalize_qk: Whether to apply LayerNorm to projected queries and keys.
+            normalize_qk: Whether to apply Q/K normalization to projected queries and keys.
+            qk_norm_type: Q/K normalization type (``"layernorm"`` or ``"rmsnorm"``).
+            query_ln: Optional custom normalization module or callable override for queries.
+            key_ln: Optional custom normalization module or callable override for keys.
             qkv_promote_dtype: Dtype promotion callable for Q/K/V projections.
             out_promote_dtype: Dtype promotion callable for the output projection.
-            ln_promote_dtype: Dtype promotion callable for Q/K LayerNorms.
+            ln_promote_dtype: Dtype promotion callable for Q/K normalizers.
             rngs: Random number generator stream(s).
             keep_rngs: Whether to store the ``rngs`` stream for runtime dropout.
             kernel_metadata: Metadata mapping for Q/K/V kernels.
@@ -329,15 +463,15 @@ class MultiHeadAttention(Module):
             out_bias_metadata: Metadata mapping for the output bias.
             query_ln_scale_metadata: Metadata mapping for ``query_ln`` scale.
             key_ln_scale_metadata: Metadata mapping for ``key_ln`` scale.
-            num_kv_heads: Optional number of key/value heads (defaults to ``num_heads``).
             qkv_dot_general: Optional ``dot_general`` callable for Q/K/V projections.
             qkv_dot_general_cls: Optional ``DotGeneralT`` class for Q/K/V projections.
             out_dot_general_cls: Optional ``DotGeneralT`` class for the output projection.
             out_dot_general: Optional ``dot_general`` callable for the output projection.
 
         Raises:
-            ValueError: If ``qkv_features`` is not divisible by ``num_heads``, or if
-                ``num_heads`` is not divisible by ``num_kv_heads``.
+            ValueError: If ``qkv_features`` is not divisible by ``num_heads``, if
+                ``num_heads`` is not divisible by ``num_kv_heads``, or if ``qk_norm_type``
+                is neither ``"layernorm"`` nor ``"rmsnorm"``.
         """
         super().__init__()
         self.num_heads = int(num_heads)
@@ -385,6 +519,20 @@ class MultiHeadAttention(Module):
         self.attention_fn = attention_fn
         self.decode = decode
         self.normalize_qk = bool(normalize_qk)
+        if qk_norm_type not in ("layernorm", "rmsnorm"):
+            raise_flax_domain_error(
+                HyperparameterDomainFault(
+                    layer_name="MultiHeadAttention",
+                    param_name="qk_norm_type",
+                    actual_repr=repr(qk_norm_type),
+                    constraint="one of ('layernorm', 'rmsnorm')",
+                    detail=(
+                        f"MultiHeadAttention qk_norm_type must be 'layernorm' or 'rmsnorm', "
+                        f"got {qk_norm_type!r}."
+                    ),
+                )
+            )
+        self.qk_norm_type = "rmsnorm" if qk_norm_type == "rmsnorm" else "layernorm"
         self.keep_rngs = bool(keep_rngs)
         if self.keep_rngs and isinstance(rngs, (Rngs, RngStream)):
             self.rngs = self.register_child("rngs", rngs)
@@ -474,30 +622,67 @@ class MultiHeadAttention(Module):
         )
 
         if self.normalize_qk:
-            self.query_ln = self.register_child(
-                "query_ln",
-                LayerNorm(
-                    self.head_dim,
-                    dtype=dtype,
-                    param_dtype=param_dtype,
-                    use_bias=False,
-                    promote_dtype=ln_promote_dtype,
-                    rngs=init_rngs,
-                    scale_metadata=query_ln_scale_metadata,
-                ),
-            )
-            self.key_ln = self.register_child(
-                "key_ln",
-                LayerNorm(
-                    self.head_dim,
-                    dtype=dtype,
-                    param_dtype=param_dtype,
-                    use_bias=False,
-                    promote_dtype=ln_promote_dtype,
-                    rngs=init_rngs,
-                    scale_metadata=key_ln_scale_metadata,
-                ),
-            )
+            if query_ln is not None:
+                self.query_ln = (
+                    self.register_child("query_ln", query_ln)
+                    if isinstance(query_ln, Module)
+                    else query_ln
+                )
+            elif self.qk_norm_type == "rmsnorm":
+                self.query_ln = self.register_child(
+                    "query_ln",
+                    RMSNorm(
+                        self.head_dim,
+                        dtype=dtype,
+                        param_dtype=param_dtype,
+                        promote_dtype=ln_promote_dtype,
+                        rngs=init_rngs,
+                        scale_metadata=query_ln_scale_metadata,
+                    ),
+                )
+            else:
+                self.query_ln = self.register_child(
+                    "query_ln",
+                    LayerNorm(
+                        self.head_dim,
+                        dtype=dtype,
+                        param_dtype=param_dtype,
+                        use_bias=False,
+                        promote_dtype=ln_promote_dtype,
+                        rngs=init_rngs,
+                        scale_metadata=query_ln_scale_metadata,
+                    ),
+                )
+
+            if key_ln is not None:
+                self.key_ln = (
+                    self.register_child("key_ln", key_ln) if isinstance(key_ln, Module) else key_ln
+                )
+            elif self.qk_norm_type == "rmsnorm":
+                self.key_ln = self.register_child(
+                    "key_ln",
+                    RMSNorm(
+                        self.head_dim,
+                        dtype=dtype,
+                        param_dtype=param_dtype,
+                        promote_dtype=ln_promote_dtype,
+                        rngs=init_rngs,
+                        scale_metadata=key_ln_scale_metadata,
+                    ),
+                )
+            else:
+                self.key_ln = self.register_child(
+                    "key_ln",
+                    LayerNorm(
+                        self.head_dim,
+                        dtype=dtype,
+                        param_dtype=param_dtype,
+                        use_bias=False,
+                        promote_dtype=ln_promote_dtype,
+                        rngs=init_rngs,
+                        scale_metadata=key_ln_scale_metadata,
+                    ),
+                )
         else:
             self.query_ln = None
             self.key_ln = None
@@ -636,8 +821,8 @@ class MultiHeadAttention(Module):
         v_proj = self.value(v_in)
 
         if self.normalize_qk and self.query_ln is not None and self.key_ln is not None:
-            q_proj = self.query_ln(q_proj)
-            k_proj = self.key_ln(k_proj)
+            q_proj = ensure_array(self.query_ln(q_proj))
+            k_proj = ensure_array(self.key_ln(k_proj))
 
         do_decode = bool(decode if decode is not None else self.decode)
         if do_decode:
@@ -650,42 +835,53 @@ class MultiHeadAttention(Module):
                         detail="Autoregressive decode=True requires init_cache() to be called before __call__.",
                     )
                 )
-            cur_idx = int(self.cache_index.value)
+            raw_idx = self.cache_index.value
+            idx_arr = ensure_array(raw_idx, dtype="int32")
             step_len = k_proj.shape[-3]
-            max_len = self.cached_key.value.shape[-3]
-            after_idx = cur_idx + step_len
-            if after_idx > max_len:
-                raise_flax_domain_error(
-                    ShapeDimensionDomainFault(
-                        operation="MultiHeadAttention.decode",
-                        expected=f"cache_index + step_len <= {max_len}",
-                        actual_shape=k_proj.shape,
-                        detail=(
-                            f"Autoregressive decoding cache overflow: cache_index ({cur_idx}) + "
-                            f"step_len ({step_len}) exceeds max_len ({max_len})."
-                        ),
-                    )
-                )
             cur_k_cache = ensure_array(self.cached_key.value)
             cur_v_cache = ensure_array(self.cached_value.value)
-            k_parts: list[JaxArray] = []
-            v_parts: list[JaxArray] = []
-            if cur_idx > 0:
-                k_parts.append(cur_k_cache[..., :cur_idx, :, :])
-                v_parts.append(cur_v_cache[..., :cur_idx, :, :])
-            k_parts.append(k_proj)
-            v_parts.append(v_proj)
-            if after_idx < max_len:
-                k_parts.append(cur_k_cache[..., after_idx:, :, :])
-                v_parts.append(cur_v_cache[..., after_idx:, :, :])
-            self.cached_key.value = jnp.concatenate(k_parts, axis=-3)
-            self.cached_value.value = jnp.concatenate(v_parts, axis=-3)
-            self.cache_index.value = after_idx
-            k_proj = self.cached_key.value
-            v_proj = self.cached_value.value
+            max_len = cur_k_cache.shape[-3]
+            if not is_proxy_jax_array(idx_arr):
+                cur_idx_int = int(raw_idx) if isinstance(raw_idx, int) else int(idx_arr.item())
+                after_idx_int = cur_idx_int + step_len
+                if after_idx_int > max_len:
+                    raise_flax_domain_error(
+                        ShapeDimensionDomainFault(
+                            operation="MultiHeadAttention.decode",
+                            expected=f"cache_index + step_len <= {max_len}",
+                            actual_shape=k_proj.shape,
+                            detail=(
+                                f"Autoregressive decoding cache overflow: cache_index ({cur_idx_int}) + "
+                                f"step_len ({step_len}) exceeds max_len ({max_len})."
+                            ),
+                        )
+                    )
+                next_idx_val: Union[int, JaxArray] = (
+                    after_idx_int if isinstance(raw_idx, int) else ensure_array(idx_arr + step_len)
+                )
+            else:
+                next_idx_val = ensure_array(idx_arr + step_len)
+
+            seq_axis = cur_k_cache.ndim - 3
+            zero_idx = ensure_array(0, dtype="int32")
+            start_indices: list[JaxArray] = []
+            for ax_i in range(cur_k_cache.ndim):
+                start_indices.append(idx_arr if ax_i == seq_axis else zero_idx)
+            next_k_cache = ensure_array(
+                jlax.dynamic_update_slice(cur_k_cache, k_proj, tuple(start_indices))
+            )
+            next_v_cache = ensure_array(
+                jlax.dynamic_update_slice(cur_v_cache, v_proj, tuple(start_indices))
+            )
+            if not is_proxy_jax_array(next_k_cache) or is_proxy_jax_array(cur_k_cache):
+                self.cached_key.value = next_k_cache
+                self.cached_value.value = next_v_cache
+                self.cache_index.value = next_idx_val
+            k_proj = next_k_cache
+            v_proj = next_v_cache
             if mask is None:
-                k_pos = jnp.reshape(jnp.arange(max_len), (1, max_len))
-                q_pos = jnp.reshape(jnp.arange(cur_idx, after_idx), (step_len, 1))
+                k_pos = jnp.reshape(jnp.arange(max_len, dtype="int32"), (1, max_len))
+                q_pos = jnp.reshape(jnp.arange(step_len, dtype="int32"), (step_len, 1)) + idx_arr
                 mask = k_pos <= q_pos
 
         det = bool(deterministic if deterministic is not None else self.deterministic)
@@ -848,41 +1044,26 @@ class RoPE(Module):
 
         seq_axis = -3 if x.ndim >= 4 else -2
         seq_len = x.shape[seq_axis]
-
-        if positions is not None:
-            pos = ensure_array(positions, dtype="float32")
-        else:
-            pos = jnp.arange(seq_len, dtype="float32")
-        if self.max_seq_len is not None:
-            pos = jnp.minimum(pos, float(max(0, self.max_seq_len - 1)))
-
-        freq_indices = jnp.arange(half_dim, dtype="float32")
-        inv_freq = 1.0 / (self.theta ** (2.0 * freq_indices / float(max(2, 2 * half_dim))))
-        angles = jnp.outer(jnp.reshape(pos, (-1,)), inv_freq)
         in_dt = sanitize_dtype_str(str(x.dtype).lower())
-        cos_val = ensure_array(jnp.cos(angles), dtype=in_dt)
-        sin_val = ensure_array(jnp.sin(angles), dtype=in_dt)
-
         x1 = x[..., :half_dim]
         x2 = x[..., half_dim : 2 * half_dim]
-        bcast_shape = [1] * x1.ndim
-        pos_elems = int(math.prod(pos.shape)) if pos.ndim > 0 else 1
-        if x.ndim >= 3 and pos.ndim == 2 and pos.shape[0] == x.shape[0] and pos.shape[1] == seq_len:
-            bcast_shape[0] = x.shape[0]
-            bcast_shape[seq_axis] = seq_len
-        elif pos_elems == seq_len:
-            bcast_shape[seq_axis] = seq_len
-        bcast_shape[-1] = half_dim
-
-        cos_b = jnp.reshape(cos_val, tuple(bcast_shape))
-        sin_b = jnp.reshape(sin_val, tuple(bcast_shape))
+        cos_b, sin_b = compute_rope_cos_sin(
+            x1.shape,
+            x.ndim,
+            seq_axis,
+            seq_len,
+            half_dim,
+            self.theta,
+            self.max_seq_len,
+            positions,
+            in_dt,
+        )
         rot_x1 = x1 * cos_b - x2 * sin_b
         rot_x2 = x1 * sin_b + x2 * cos_b
-        rotated = jnp.concatenate([rot_x1, rot_x2], axis=-1)
         if x.shape[-1] > 2 * half_dim:
             rest = x[..., 2 * half_dim :]
-            return jnp.concatenate([rotated, rest], axis=-1)
-        return rotated
+            return rope_concat_last_axis([rot_x1, rot_x2, rest], x.shape[-1])
+        return rope_concat_last_axis([rot_x1, rot_x2], 2 * half_dim)
 
 
 class PReLU(Module):
@@ -956,8 +1137,15 @@ __all__ = [
     "MultiHeadAttention",
     "MultiHeadDotProductAttention",
     "PReLU",
+    "PairwiseMaskFnProtocol",
+    "QKNormCallableProtocol",
+    "QKNormKind",
+    "QKNormLayerType",
     "RoPE",
-    "dot_product_attention",
-    "ones_init",
+    "combine_masks",
     "default_bias_init",
+    "dot_product_attention",
+    "make_attention_mask",
+    "make_causal_mask",
+    "ones_init",
 ]

@@ -14,6 +14,12 @@ from typing import Optional, Tuple, Union
 from zero_jax import lax
 from zero_jax import numpy as jnp
 
+from zero_flax._ad_ops import (
+    ad_broadcast,
+    ad_stack,
+    is_currently_tracing,
+    linear_matmul_nd,
+)
 from zero_flax._errors import (
     EinsumEquationDomainFault,
     HyperparameterDomainFault,
@@ -246,9 +252,9 @@ class Linear(Module):
                 preferred_element_type=self.preferred_element_type,
             )
         else:
-            out = jnp.dot(x, k)
+            out = linear_matmul_nd(x, k)
         if b_raw is not None:
-            out = out + b_raw
+            out = out + ad_broadcast(b_raw, out.shape)
         if self.preferred_element_type is not None:
             out = ensure_array(out, dtype=self.preferred_element_type)
         return out
@@ -538,19 +544,49 @@ class LinearGeneral(Module):
                 precision=self.precision,
                 preferred_element_type=self.preferred_element_type,
             )
+        elif (
+            is_currently_tracing()
+            and len(rhs_batch_axes) == 0
+            and len(norm_axes) == 1
+            and norm_axes[0] == ndim - 1
+            and len(self.out_features) == 2
+        ):
+            head_slices: list[JaxArray] = []
+            for h_idx in range(self.out_features[0]):
+                head_slices.append(linear_matmul_nd(x, k[:, h_idx, :]))
+            out = ad_stack(head_slices, axis=x.ndim - 1)
+        elif (
+            is_currently_tracing()
+            and len(rhs_batch_axes) == 0
+            and len(norm_axes) == 2
+            and norm_axes == (ndim - 2, ndim - 1)
+            and len(self.out_features) == 1
+        ):
+            acc_lg = linear_matmul_nd(x[..., 0, :], k[0, :, :])
+            for h_idx in range(1, self.in_features[0]):
+                acc_lg = acc_lg + linear_matmul_nd(x[..., h_idx, :], k[h_idx, :, :])
+            out = acc_lg
+        elif (
+            is_currently_tracing()
+            and len(rhs_batch_axes) == 0
+            and len(norm_axes) == 1
+            and norm_axes[0] == ndim - 1
+            and len(self.out_features) == 1
+        ):
+            out = linear_matmul_nd(x, k)
         else:
             out = jnp.tensordot(x, k, axes=(norm_axes, kernel_contract_axes))
 
         if b_raw is not None:
             b_arr = b_raw
-            if b_arr.ndim < out.ndim:
+            if b_arr.ndim < out.ndim and len(rhs_batch_axes) > 0:
                 bcast_shape = (
                     b_arr.shape[: len(rhs_batch_axes)]
                     + (1,) * (out.ndim - b_arr.ndim)
                     + b_arr.shape[len(rhs_batch_axes) :]
                 )
-                b_arr = jnp.reshape(b_arr, bcast_shape)
-            out = out + b_arr
+                b_arr = jnp.reshape(b_arr + 0.0, bcast_shape)
+            out = out + ad_broadcast(b_arr, out.shape)
         if self.preferred_element_type is not None:
             out = ensure_array(out, dtype=self.preferred_element_type)
         return out

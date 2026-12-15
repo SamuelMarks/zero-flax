@@ -9,24 +9,39 @@ or parallel device mapping (`Pmap`).
 from __future__ import annotations
 
 import inspect
-from collections.abc import Mapping, Sequence
-from typing import Optional, Protocol, Tuple, TypeAlias, TypeGuard, Union
+from collections.abc import Callable, Mapping, Sequence
+from typing import Optional, ParamSpec, Protocol, Tuple, TypeAlias, TypeGuard, Union
 
 import zero_jax
+from ml_switcheroo_compiler.contracts import trace_functionalized_module_to_proven_graph
+from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
+from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
+from ml_switcheroo_compiler.core.tensor import TensorConfig, ensure_tensor
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
+from ml_switcheroo_compiler.tracing.tracer import ProxyTensor, trace_callable_to_proven_graph
+from ml_switcheroo_compiler.transforms.pass_manager import PassManager
+from ml_switcheroo_ir import DType as IRDType
+from ml_switcheroo_ir import FullyVerifiedPhase, ProvenGraph, TensorSpec, prove_fully_verified
 from zero_jax import ad_checkpoint as jad_checkpoint
 from zero_jax import lax as jlax
 from zero_jax import numpy as jnp
 from zero_jax._types import PyTree as JaxPyTree
-from zero_jax._types import VariadicCallable
+from zero_jax._types import VariadicCallable, as_variadic_callable
+from zero_jax.api._graph_eval import canonicalize_graph_for_onnx
 from zero_jax.sharding import Sharding
-from zero_jax.stages import Lowered, Traced
+from zero_jax.stages import ArgInfo, Lowered, OutInfo, Traced
 
-from zero_flax._errors import TransformTargetDomainFault, raise_flax_domain_error
+from zero_flax._errors import (
+    TransformTargetDomainFault,
+    raise_compiler_boundary,
+    raise_flax_domain_error,
+    raise_ir_boundary,
+)
 from zero_flax.nnx.filterlib import FilterLiteral, to_predicate
 from zero_flax.nnx.module import Module, merge, split
 from zero_flax.nnx.rnglib import Rngs, RngStream
 from zero_flax.nnx.state import State
+from zero_flax.nnx.variables import Param
 from zero_flax.types import (
     ArrayLike,
     AxisName,
@@ -287,23 +302,6 @@ def _instantiate_target(
     return target
 
 
-def _slice_along_axis(arr: JaxArray, axis: int, index: int) -> JaxArray:
-    """Slice ``arr`` at ``index`` along ``axis``.
-
-    Args:
-        arr: Input tensor to slice.
-        axis: Dimension index along which to extract element ``index``.
-        index: Element position along ``axis``.
-
-    Returns:
-        Sliced ``JaxArray`` with ``axis`` removed.
-    """
-    norm_ax = axis if axis >= 0 else max(0, arr.ndim + axis)
-    moved: JaxArray = jnp.swapaxes(arr, 0, norm_ax) if norm_ax != 0 else arr
-    res: JaxArray = moved[index]
-    return res
-
-
 def _is_callable_target(
     instance: WrappedCallableType,
 ) -> TypeGuard[TransformTargetProtocol]:
@@ -377,47 +375,63 @@ def _call_wrapped(
     return ensure_array(raw_res)
 
 
-def _stack_step_results(
-    step_results: Sequence[TransformOutput],
-    out_axes: Union[int, Sequence[Optional[int]], None],
-) -> TransformOutput:
-    """Stack a non-empty sequence of per-step ``TransformOutput`` results along ``out_axes``.
+_IR_DTYPE_LOOKUP: dict[str, IRDType] = {
+    "float64": IRDType.float64,
+    "float32": IRDType.float32,
+    "float16": IRDType.float16,
+    "bfloat16": IRDType.bfloat16,
+    "complex64": IRDType.complex64,
+    "complex128": IRDType.complex128,
+    "int64": IRDType.int64,
+    "int32": IRDType.int32,
+    "int16": IRDType.int16,
+    "int8": IRDType.int8,
+    "uint64": IRDType.uint64,
+    "uint32": IRDType.uint32,
+    "uint16": IRDType.uint16,
+    "uint8": IRDType.uint8,
+    "bool": IRDType.bool,
+}
+
+
+def _extract_primary_compiler_tensor(out: TransformOutput) -> CompilerTensor:
+    """Extract the primary ``CompilerTensor`` leaf from a ``TransformOutput``.
 
     Args:
-        step_results: Sequence of per-step array or tuple-of-array outputs.
-        out_axes: Output axis specification (integer, ``None``, or sequence of optional ints).
+        out: Single ``JaxArray`` or nested tuple of ``JaxArray`` outputs.
 
     Returns:
-        Stacked ``JaxArray`` or tuple of ``JaxArray``s.
+        Primary ``CompilerTensor`` handle.
     """
-    first_res = step_results[0]
-    default_ax = out_axes if isinstance(out_axes, int) else 0
-    if isinstance(first_res, tuple):
-        tuple_steps = [s for s in step_results if isinstance(s, tuple)]
-        num_tuple_elems = len(first_res)
-        stacked_tuple: list[Union[JaxArray, Tuple[JaxArray, ...]]] = []
-        for t_i in range(num_tuple_elems):
-            elem_axis = (
-                out_axes[t_i]
-                if isinstance(out_axes, Sequence) and t_i < len(out_axes)
-                else (None if out_axes is None else default_ax)
-            )
-            first_elem = first_res[t_i]
-            if elem_axis is None or isinstance(first_elem, tuple):
-                stacked_tuple.append(first_elem)
-            else:
-                pieces = [
-                    jnp.expand_dims(ensure_array(step_r[t_i]), axis=elem_axis)
-                    for step_r in tuple_steps
-                ]
-                stacked_tuple.append(jnp.concatenate(pieces, axis=elem_axis))
-        return tuple(stacked_tuple)
+    if isinstance(out, tuple):
+        first = out[0] if len(out) > 0 else jnp.asarray(0.0)
+        return ensure_tensor(first._tensor)
+    return ensure_tensor(out._tensor)
 
-    if out_axes is None:
-        return first_res
-    arr_steps = [s for s in step_results if not isinstance(s, tuple)]
-    slices_out = [jnp.expand_dims(step_r, axis=default_ax) for step_r in arr_steps]
-    return jnp.concatenate(slices_out, axis=default_ax)
+
+def _extract_proven_out_info(proven: ProvenGraph[FullyVerifiedPhase]) -> OutInfo:
+    """Derive ``zero_jax.stages.OutInfo`` from a ``ProvenGraph[FullyVerifiedPhase]``.
+
+    Args:
+        proven: Verified IR graph witness.
+
+    Returns:
+        Populated ``OutInfo`` descriptor for the primary graph output.
+    """
+    graph = proven.graph
+    out_id = graph.outputs[0]
+    out_node = graph.nodes.get(out_id)
+    if out_node is None:
+        in_spec = graph.input_specs[out_id]
+        return OutInfo(shape=in_spec.shape, dtype=str(in_spec.dtype.value))
+    raw_sm = out_node.shape_metadata
+    shape_tup: tuple[int | str, ...] = (
+        tuple(int(d) if isinstance(d, int) and not isinstance(d, bool) else str(d) for d in raw_sm)
+        if raw_sm is not None
+        else ()
+    )
+    dt_str = str(out_node.dtype.value) if out_node.dtype is not None else "float32"
+    return OutInfo(shape=shape_tup, dtype=dt_str)
 
 
 def _resolve_sharding_arg(
@@ -447,16 +461,6 @@ def _is_currently_tracing() -> bool:
         ``True`` if ``_tracer.is_tracing`` is active, else ``False``.
     """
     return bool(_tracer.is_tracing)
-
-
-def _restore_tracer_state(prev_tracing: bool) -> None:
-    """Stop active tracing on error and restore ``_tracer.is_tracing`` to ``prev_tracing``.
-
-    Args:
-        prev_tracing: Previous boolean tracing state before ``_jit_fn`` invocation.
-    """
-    _tracer.stop_tracing()
-    _tracer.is_tracing = prev_tracing
 
 
 def _coerce_transform_output(raw: JaxPyTree) -> TransformOutput:
@@ -607,37 +611,154 @@ class Jit(Module):
         """
         return self._trace_count
 
+    def _trace_to_proven_graph(
+        self,
+        arr_args: Tuple[JaxArray, ...],
+        arr_kwargs: dict[str, JaxArray],
+    ) -> Tuple[Tuple[ArgInfo, ...], ProvenGraph[FullyVerifiedPhase]]:
+        """Trace ``self.wrapped_module`` into a ``ProvenGraph[FullyVerifiedPhase]``.
+
+        Args:
+            arr_args: Sample positional ``JaxArray`` arguments.
+            arr_kwargs: Sample keyword ``JaxArray`` arguments.
+
+        Returns:
+            Pair ``(args_info, proven_graph)``.
+        """
+        from zero_flax._algebra.dialect import CANONICAL_FLAX_DTYPE_MAP, ZERO_FLAX_DIALECT_CONTRACT
+
+        if not _is_callable_target(self.wrapped_module):
+            _call_wrapped(self.wrapped_module, *arr_args, **arr_kwargs)
+
+        args_info_list: list[ArgInfo] = []
+        input_specs: list[TensorSpec] = []
+        for arr in arr_args:
+            dt_str = sanitize_dtype_str(str(arr.dtype).lower())
+            args_info_list.append(ArgInfo(shape=arr.shape, dtype=dt_str))
+            ir_dt = _IR_DTYPE_LOOKUP.get(dt_str, IRDType.float32)
+            input_specs.append(TensorSpec(shape=arr.shape, dtype=ir_dt))
+
+        if (
+            isinstance(self.wrapped_module, Module)
+            and len(arr_kwargs) == 0
+            and len(input_specs) > 0
+        ):
+            proven_mod = raise_compiler_boundary(
+                trace_functionalized_module_to_proven_graph(
+                    ZERO_FLAX_DIALECT_CONTRACT,
+                    self.wrapped_module,
+                    input_specs,
+                    name="NnxJitModule",
+                )
+            )
+            return tuple(args_info_list), proven_mod
+
+        named_specs: dict[str, TensorSpec] = {}
+        for idx, spec in enumerate(input_specs):
+            named_specs[f"arg_{idx}"] = spec
+
+        def _callable_trace_thunk(*proxies: ProxyTensor) -> CompilerTensor:
+            """Wrap symbolic ``ProxyTensor`` arguments into ``JaxArray``s and trace ``self.wrapped_module``.
+
+            Args:
+                *proxies: Symbolic positional ``ProxyTensor`` operands.
+
+            Returns:
+                Primary traced ``CompilerTensor`` output.
+            """
+            jax_proxies: list[JaxArray] = []
+            for p_idx, proxy in enumerate(proxies):
+                ref_arr = arr_args[p_idx]
+                dt_s = sanitize_dtype_str(str(ref_arr.dtype).lower())
+                c_dt = CANONICAL_FLAX_DTYPE_MAP.get(dt_s, CompilerDType.float32)
+                jax_proxies.append(
+                    jnp.ndarray(CompilerTensor(proxy, TensorConfig(ref_arr.shape, c_dt, None)))
+                )
+            if isinstance(self.wrapped_module, Module):
+                gdef_t, st_t = split(self.wrapped_module)
+                cloned_mod = merge(gdef_t, st_t)
+                out_t = _call_wrapped(cloned_mod, *jax_proxies, **arr_kwargs)
+                return _extract_primary_compiler_tensor(out_t)
+            out_f = _call_wrapped(self.wrapped_module, *jax_proxies, **arr_kwargs)
+            return _extract_primary_compiler_tensor(out_f)
+
+        proven_fn = raise_compiler_boundary(
+            trace_callable_to_proven_graph(
+                _callable_trace_thunk,
+                named_specs,
+                name="NnxJitCallable",
+            )
+        )
+        canon_fn_graph = canonicalize_graph_for_onnx(proven_fn.thaw())
+        grounded_fn = raise_ir_boundary(prove_fully_verified(canon_fn_graph))
+        return tuple(args_info_list), grounded_fn
+
     def trace(self, *args: ArrayLike, **kwargs: ArrayLike) -> Traced:
-        """Return a :class:`zero_jax.stages.Traced` stage for sample arguments.
+        """Trace ``self.wrapped_module`` to a :class:`zero_jax.stages.Traced` carrying ``ProvenGraph[FullyVerifiedPhase]``.
+
+        Splits stateful ``nnx.Module`` targets via ``ZERO_FLAX_DIALECT_CONTRACT`` (`nnx.split`),
+        traces the functionalized pure forward computation over symbolic ``ProxyTensor``s, and
+        certifies Phase-4 ``ProvenGraph[FullyVerifiedPhase]``.
 
         Args:
             *args: Sample positional array arguments.
             **kwargs: Sample keyword array arguments.
 
         Returns:
-            ``zero_jax.stages.Traced`` object.
+            Populated ``zero_jax.stages.Traced`` witness carrying ``proven_graph`` and ``frozen_graph``.
         """
-        _ = (args, kwargs)
-        return Traced(fun=self._jit_fn)
+        from zero_flax._algebra.witnesses import freeze_flax_graph
+
+        arr_args = tuple(ensure_array(a) for a in args)
+        arr_kwargs = {k: ensure_array(v) for k, v in kwargs.items()}
+        args_info, proven = self._trace_to_proven_graph(arr_args, arr_kwargs)
+        frozen = freeze_flax_graph(proven.thaw())
+        out_info = _extract_proven_out_info(proven)
+        return Traced(
+            fun=self._jit_fn,
+            args_info=args_info,
+            out_info=out_info,
+            frozen_graph=frozen,
+            proven_graph=proven,
+        )
 
     def lower(self, *args: ArrayLike, **kwargs: ArrayLike) -> Lowered:
-        """Return a :class:`zero_jax.stages.Lowered` stage for sample arguments.
+        """Trace, optimize via ``PassManager``, and lower to :class:`zero_jax.stages.Lowered`.
+
+        Runs ``self.trace(*args, **kwargs)``, executes ``PassManager.run_proven`` followed by
+        ``PassManager.prove_grounded_pipeline``, and returns a populated ``Lowered`` stage
+        carrying the optimized ``ProvenGraph[FullyVerifiedPhase]``.
 
         Args:
             *args: Sample positional array arguments.
             **kwargs: Sample keyword array arguments.
 
         Returns:
-            ``zero_jax.stages.Lowered`` object.
+            Populated ``zero_jax.stages.Lowered`` witness carrying ``proven_graph`` and ``frozen_graph``.
         """
-        _ = (args, kwargs)
-        return Lowered(fun=self._jit_fn)
+        from zero_flax._algebra.witnesses import freeze_flax_graph
+
+        arr_args = tuple(ensure_array(a) for a in args)
+        arr_kwargs = {k: ensure_array(v) for k, v in kwargs.items()}
+        args_info, traced_proven = self._trace_to_proven_graph(arr_args, arr_kwargs)
+        pm = PassManager()
+        acyc = raise_compiler_boundary(pm.run_proven(traced_proven.thaw()))
+        lowered_proven = raise_ir_boundary(prove_fully_verified(acyc.thaw()))
+        lowered_frozen = freeze_flax_graph(lowered_proven.thaw())
+        out_info = _extract_proven_out_info(lowered_proven)
+        return Lowered(
+            fun=self._jit_fn,
+            args_info=args_info,
+            out_info=out_info,
+            frozen_graph=lowered_frozen,
+            proven_graph=lowered_proven,
+        )
 
     def __call__(self, *args: ArrayLike, **kwargs: ArrayLike) -> TransformOutput:
         """Execute the JIT-wrapped module or callable on ``*args`` and ``**kwargs``.
 
         Splits ``self.wrapped_module`` into ``(GraphDef, State)``, executes through
-        ``zero_jax.jit`` when not already inside an outer trace, and merges the updated
+        ``zero_jax.jit`` without any silent eager fallback, and merges the updated
         ``State`` back into ``self.wrapped_module``.
 
         Args:
@@ -664,47 +785,15 @@ class Jit(Module):
             return _call_wrapped(self.wrapped_module, *arr_args, **arr_kwargs)
 
         if isinstance(self.wrapped_module, Module):
-            gdef, st = split(self.wrapped_module)
-            prev_graph = _tracer.active_graph
-            prev_tracing = _is_currently_tracing()
-            try:
-                jit_out, jit_new_st = self._jit_fn(st, *arr_args, **arr_kwargs)
-                self.wrapped_module.update(jit_new_st)
-                return _coerce_transform_output(jit_out)
-            except (
-                IndexError,
-                KeyError,
-                RuntimeError,
-                ValueError,
-                ArithmeticError,
-                AttributeError,
-                TypeError,
-            ):
-                _restore_tracer_state(prev_tracing)
-                _tracer.active_graph = prev_graph
-                reconstructed = merge(gdef, st)
-                out_eager = _call_wrapped(reconstructed, *arr_args, **arr_kwargs)
-                _, new_st = split(reconstructed)
-                self.wrapped_module.update(new_st)
-                return out_eager
+            _, st = split(self.wrapped_module)
+            jit_res = self._jit_fn(st, *arr_args, **arr_kwargs)
+            out_pair = jit_res if isinstance(jit_res, tuple) else (jit_res, st)
+            next_st = out_pair[1] if len(out_pair) >= 2 and isinstance(out_pair[1], State) else st
+            self.wrapped_module.update(next_st)
+            return _coerce_transform_output(out_pair[0])
 
-        prev_graph = _tracer.active_graph
-        prev_tracing = _is_currently_tracing()
-        try:
-            fn_res = self._jit_fn(*arr_args, **arr_kwargs)
-            return _coerce_transform_output(fn_res)
-        except (
-            IndexError,
-            KeyError,
-            RuntimeError,
-            ValueError,
-            ArithmeticError,
-            AttributeError,
-            TypeError,
-        ):
-            _restore_tracer_state(prev_tracing)
-            _tracer.active_graph = prev_graph
-            return _call_wrapped(self.wrapped_module, *arr_args, **arr_kwargs)
+        fn_res = self._jit_fn(*arr_args, **arr_kwargs)
+        return _coerce_transform_output(fn_res)
 
 
 class Remat(Module):
@@ -995,64 +1084,43 @@ class Vmap(Module):
             _, cur_st = split(self.wrapped_module)
             state_axes_tree = self._build_state_axes(cur_st)
 
+        arr_kwargs = {k: ensure_array(v) for k, v in kwargs.items()}
         ax_name_str = str(self.axis_name) if self.axis_name is not None else "_nnx_vmap_axis"
         spmd_str = str(self.spmd_axis_name) if self.spmd_axis_name is not None else None
-        out_ax_spec = self.out_axes if isinstance(self.out_axes, int) else 0
-        if (
-            len(kwargs) == 0
-            and batch_len > 0
-            and isinstance(self.out_axes, int)
-            and state_axes_tree is None
-            and all(a.ndim > 0 for a in arr_args)
-            and _is_callable_target(self.wrapped_module)
-        ):
+        eff_in_axes_list: list[Optional[int]] = []
+        for arr_a, ax_a in zip(arr_args, arg_axes, strict=False):
+            eff_in_axes_list.append(ax_a if (ax_a is not None and arr_a.ndim > 0) else None)
 
-            def _vmap_single(*v_args: JaxPyTree) -> JaxPyTree:
-                """Single-element callable mapped by ``zero_jax.vmap``.
+        def _vmap_single(*v_args: ArrayLike) -> JaxPyTree:
+            """Single-element callable mapped by ``zero_jax.vmap``.
 
-                Args:
-                    *v_args: Sliced positional arguments for one batch element.
+            Args:
+                *v_args: Sliced positional arguments for one batch element.
 
-                Returns:
-                    Output for the single batch element.
-                """
-                jlax.control_flow.apply_axis_collective("all_gather", jnp.asarray(0.0), ax_name_str)
-                s_args: list[Union[ArrayLike, Tuple[ArrayLike, ...]]] = [
-                    ensure_array(a)
-                    for a in v_args
-                    if isinstance(a, (JaxArray, int, float, bool, list, tuple))
-                ]
-                return _call_wrapped(self.wrapped_module, *s_args)
-
-            vmapped_fn = zero_jax.vmap(
-                _vmap_single,
-                in_axes=tuple(arg_axes),
-                axis_name=ax_name_str,
-                axis_size=batch_len,
-                out_axes=out_ax_spec,
-                spmd_axis_name=spmd_str,
-            )
-            vmap_out = vmapped_fn(*arr_args)
-            return _coerce_transform_output(vmap_out)
-
-        step_results: list[TransformOutput] = []
-        for idx in range(batch_len):
-            step_args: list[ArrayLike] = []
-            for arr_a, ax_a in zip(arr_args, arg_axes, strict=False):
-                if ax_a is not None and arr_a.ndim > 0:
-                    step_args.append(_slice_along_axis(arr_a, ax_a, idx))
-                else:
-                    step_args.append(arr_a)
+            Returns:
+                Output for the single batch element.
+            """
+            jlax.control_flow.apply_axis_collective("all_gather", jnp.asarray(0.0), ax_name_str)
+            s_args: list[JaxArray] = [ensure_array(a_item) for a_item in v_args]
             if isinstance(self.wrapped_module, Module) and state_axes_tree is not None:
                 gdef_v, st_v = split(self.wrapped_module)
                 mod_v = merge(gdef_v, st_v)
-                step_results.append(_call_wrapped(mod_v, *step_args, **kwargs))
+                res_v = _call_wrapped(mod_v, *s_args, **arr_kwargs)
                 _, new_st_v = split(mod_v)
                 self.wrapped_module.update(new_st_v)
-            else:
-                step_results.append(_call_wrapped(self.wrapped_module, *step_args, **kwargs))
+                return res_v
+            return _call_wrapped(self.wrapped_module, *s_args, **arr_kwargs)
 
-        return _stack_step_results(step_results, self.out_axes)
+        vmapped_fn = zero_jax.vmap(
+            _vmap_single,
+            in_axes=tuple(eff_in_axes_list),
+            axis_name=ax_name_str,
+            axis_size=batch_len,
+            out_axes=self.out_axes,
+            spmd_axis_name=spmd_str,
+        )
+        vmap_out = vmapped_fn(*arr_args)
+        return _coerce_transform_output(vmap_out)
 
 
 class Scan(Module):
@@ -1426,59 +1494,208 @@ class Pmap(Module):
         if num_devices is None:
             return _call_wrapped(self.wrapped_module, *args, **kwargs)
 
+        arr_kwargs = {k: ensure_array(v) for k, v in kwargs.items()}
         ax_name_str = str(self.axis_name) if self.axis_name is not None else "_nnx_pmap_axis"
-        if (
-            len(kwargs) == 0
-            and num_devices > 0
-            and len(self.static_broadcasted_argnums) == 0
-            and all(a.ndim > 0 for a in arr_args)
-            and _is_callable_target(self.wrapped_module)
-        ):
+        eff_pmap_axes_list: list[Optional[int]] = []
+        for arg_idx, arr_a in enumerate(arr_args):
+            if arg_idx not in self.static_broadcasted_argnums and arr_a.ndim > 0:
+                eff_pmap_axes_list.append(self.in_axes)
+            else:
+                eff_pmap_axes_list.append(None)
 
-            def _pmap_single(*p_args: JaxPyTree) -> JaxPyTree:
-                """Single-replica callable mapped by ``zero_jax.pmap``.
+        def _pmap_single(*p_args: ArrayLike) -> JaxPyTree:
+            """Single-replica callable mapped by ``zero_jax.pmap``.
+
+            Args:
+                *p_args: Sliced positional arguments for one device replica.
+
+            Returns:
+                Output for the single device replica.
+            """
+            jlax.control_flow.apply_axis_collective("all_gather", jnp.asarray(0.0), ax_name_str)
+            s_args: list[JaxArray] = [ensure_array(a_item) for a_item in p_args]
+            return _call_wrapped(self.wrapped_module, *s_args, **arr_kwargs)
+
+        pmapped_fn = zero_jax.pmap(
+            _pmap_single,
+            axis_name=ax_name_str,
+            in_axes=tuple(eff_pmap_axes_list),
+            out_axes=self.out_axes,
+            devices=self.devices,
+            axis_size=num_devices,
+            backend=self.backend,
+            donate_argnums=self.donate_argnums,
+        )
+        pmap_out = pmapped_fn(*arr_args)
+        return _coerce_transform_output(pmap_out)
+
+
+AdArgType: TypeAlias = Union[Module, JaxPyTree]
+_AdP = ParamSpec("_AdP")
+
+
+class AdResultCallableProtocol(Protocol):
+    """Protocol for reverse-mode ``value_and_grad`` callables over ``Module`` or ``PyTree`` inputs."""
+
+    def __call__(self, *args: AdArgType, **kwargs: JaxPyTree) -> Tuple[JaxPyTree, JaxPyTree]:
+        """Evaluate value and gradient at ``(*args, **kwargs)``.
+
+        Args:
+            *args: Positional ``Module`` or ``PyTree`` arguments.
+            **kwargs: Keyword ``PyTree`` arguments.
+
+        Returns:
+            Pair ``(value_or_value_aux, gradients)``.
+        """
+
+
+class GradResultCallableProtocol(Protocol):
+    """Protocol for reverse-mode ``grad`` callables over ``Module`` or ``PyTree`` inputs."""
+
+    def __call__(self, *args: AdArgType, **kwargs: JaxPyTree) -> JaxPyTree:
+        """Evaluate reverse-mode gradient at ``(*args, **kwargs)``.
+
+        Args:
+            *args: Positional ``Module`` or ``PyTree`` arguments.
+            **kwargs: Keyword ``PyTree`` arguments.
+
+        Returns:
+            Gradient ``PyTree`` (or ``(gradients, aux)`` when ``has_aux=True``).
+        """
+
+
+def _filter_non_module_pytrees(raw_args: Sequence[AdArgType]) -> Tuple[JaxPyTree, ...]:
+    """Extract non-``Module`` PyTree arguments from ``raw_args`` without generator ``if`` filters.
+
+    Args:
+        raw_args: Sequence of positional ``AdArgType`` operands.
+
+    Returns:
+        Tuple of ``JaxPyTree`` operands.
+
+    Raises:
+        TypeError: If an unexpected ``nnx.Module`` appears in a pure-PyTree position.
+    """
+    out: list[JaxPyTree] = []
+    for item in raw_args:
+        if isinstance(item, Module):
+            raise_flax_domain_error(
+                TransformTargetDomainFault(
+                    transform_name="nnx.value_and_grad",
+                    target_repr=str(type(item)),
+                    detail="Secondary nnx.Module argument is not a pure JaxPyTree; pass Module at argnums=0.",
+                    is_type_error=True,
+                )
+            )
+        out.append(item)
+    return tuple(out)
+
+
+def value_and_grad(
+    fun: Callable[_AdP, JaxPyTree],
+    argnums: Union[int, Sequence[int]] = 0,
+    *,
+    has_aux: bool = False,
+) -> AdResultCallableProtocol:
+    """Compute value and reverse-mode gradients of ``fun`` over ``nnx.Module`` or ``PyTree`` inputs.
+
+    When the differentiated target at ``argnums == 0`` is an ``nnx.Module``, splits the module via
+    ``nnx.split(module, Param)``, differentiates symbolically with ``zero_jax.value_and_grad``
+    over the ``Param`` ``State`` PyTree, updates non-parameter buffers (`BatchStat`/`Cache`) on
+    the module, and returns ``(value, param_state_grads)``.
+
+    Args:
+        fun: Differentiable scalar-loss function (or ``(loss, aux)`` when ``has_aux=True``).
+        argnums: Argument index or sequence of indices to differentiate with respect to.
+        has_aux: Whether ``fun`` returns ``(loss, aux_data)``.
+
+    Returns:
+        Wrapped callable returning ``(loss_or_pair, grads)``.
+    """
+    v_fun = as_variadic_callable(fun)
+
+    def _wrapped(*args: AdArgType, **kwargs: JaxPyTree) -> Tuple[JaxPyTree, JaxPyTree]:
+        """Evaluate value and gradient of ``fun`` at ``(*args, **kwargs)``.
+
+        Args:
+            *args: Positional arguments (first argument may be an ``nnx.Module`` or ``PyTree``).
+            **kwargs: Keyword PyTree arguments.
+
+        Returns:
+            Pair ``(value_or_value_aux, gradients)``.
+        """
+        if len(args) >= 1 and isinstance(args[0], Module) and argnums == 0:
+            target_mod = args[0]
+            gdef, param_st, rest_st = split(target_mod, Param)
+            tail_args = _filter_non_module_pytrees(args[1:])
+
+            def _state_loss(p_st: State, *r_args: JaxPyTree, **r_kw: JaxPyTree) -> JaxPyTree:
+                """Evaluate ``fun`` on a reconstructed ``nnx.Module`` from ``p_st``.
 
                 Args:
-                    *p_args: Sliced positional arguments for one device replica.
+                    p_st: Differentiated ``Param`` ``State`` PyTree.
+                    *r_args: Remaining positional arguments.
+                    **r_kw: Keyword arguments.
 
                 Returns:
-                    Output for the single device replica.
+                    Scalar loss (or ``(loss, aux)``).
                 """
-                jlax.control_flow.apply_axis_collective("all_gather", jnp.asarray(0.0), ax_name_str)
-                s_args: list[Union[ArrayLike, Tuple[ArrayLike, ...]]] = [
-                    ensure_array(a)
-                    for a in p_args
-                    if isinstance(a, (JaxArray, int, float, bool, list, tuple))
-                ]
-                return _call_wrapped(self.wrapped_module, *s_args)
+                merged = merge(gdef, p_st, rest_st)
+                out_loss = v_fun(merged, *r_args, **r_kw)
+                _, _, next_rest = split(merged, Param)
+                target_mod.update(next_rest)
+                return out_loss
 
-            pmapped_fn = zero_jax.pmap(
-                _pmap_single,
-                axis_name=ax_name_str,
-                in_axes=self.in_axes,
-                out_axes=self.out_axes,
-                devices=self.devices,
-                axis_size=num_devices,
-                backend=self.backend,
-                donate_argnums=self.donate_argnums,
-            )
-            pmap_out = pmapped_fn(*arr_args)
-            return _coerce_transform_output(pmap_out)
+            vg = zero_jax.value_and_grad(_state_loss, argnums=0, has_aux=has_aux)
+            val_m, grads_m = vg(param_st, *tail_args, **kwargs)
+            return val_m, grads_m
 
-        step_results: list[TransformOutput] = []
-        for idx in range(num_devices):
-            step_args: list[ArrayLike] = []
-            for arg_idx, arr_a in enumerate(arr_args):
-                if arg_idx not in self.static_broadcasted_argnums and arr_a.ndim > 0:
-                    step_args.append(_slice_along_axis(arr_a, self.in_axes, idx))
-                else:
-                    step_args.append(arr_a)
-            step_results.append(_call_wrapped(self.wrapped_module, *step_args, **kwargs))
+        pytree_args = _filter_non_module_pytrees(args)
+        vg_tree = zero_jax.value_and_grad(v_fun, argnums=argnums, has_aux=has_aux)
+        val_t, grads_t = vg_tree(*pytree_args, **kwargs)
+        return val_t, grads_t
 
-        return _stack_step_results(step_results, self.out_axes)
+    return _wrapped
+
+
+def grad(
+    fun: Callable[_AdP, JaxPyTree],
+    argnums: Union[int, Sequence[int]] = 0,
+    *,
+    has_aux: bool = False,
+) -> GradResultCallableProtocol:
+    """Compute reverse-mode gradients of ``fun`` over ``nnx.Module`` or ``PyTree`` inputs.
+
+    Args:
+        fun: Differentiable scalar-loss function (or ``(loss, aux)`` when ``has_aux=True``).
+        argnums: Argument index or sequence of indices to differentiate with respect to.
+        has_aux: Whether ``fun`` returns ``(loss, aux_data)``.
+
+    Returns:
+        Wrapped callable returning ``grads`` (or ``(grads, aux)`` when ``has_aux=True``).
+    """
+    vg_fn = value_and_grad(fun, argnums=argnums, has_aux=has_aux)
+
+    def _grad_wrapped(*args: AdArgType, **kwargs: JaxPyTree) -> JaxPyTree:
+        """Evaluate reverse-mode gradients of ``fun`` at ``(*args, **kwargs)``.
+
+        Args:
+            *args: Positional arguments.
+            **kwargs: Keyword arguments.
+
+        Returns:
+            ``grads`` when ``not has_aux``, else ``(grads, aux)``.
+        """
+        val_out, grads_out = vg_fn(*args, **kwargs)
+        if has_aux and isinstance(val_out, tuple) and len(val_out) == 2:
+            return grads_out, val_out[1]
+        return grads_out
+
+    return _grad_wrapped
 
 
 __all__ = [
+    "AdArgType",
     "InitArgValue",
     "InitArgsType",
     "InitKwargsType",
@@ -1491,4 +1708,6 @@ __all__ = [
     "TransformOutput",
     "TransformTargetProtocol",
     "Vmap",
+    "grad",
+    "value_and_grad",
 ]

@@ -10,6 +10,7 @@ and `OptState`) without `Any`, `object`, or reflection.
 from __future__ import annotations
 
 import os
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from typing import (
     Generic,
@@ -24,6 +25,18 @@ from typing import (
 )
 
 from ml_switcheroo_compiler.core.tensor import Tensor
+from ml_switcheroo_compiler.transforms.autodiff_rules.common import (
+    _DIFFERENTIABLE_OP_WITNESSES,
+    UnconnectedGradients,
+)
+from ml_switcheroo_compiler.transforms.autodiff_rules.custom_rules import (
+    CUSTOM_OP_DICTIONARIES,
+)
+from ml_switcheroo_compiler.transforms.autodiff_rules.vjp_registry import (
+    _VJP_REGISTRY,
+    register_vjp,
+)
+from ml_switcheroo_ir import LogicalGraph, LogicalNode
 from zero_chex.types import PyTree as ChexPyTree
 from zero_jax import numpy as jnp
 from zero_jax import tree_util as jax_tree_util
@@ -62,6 +75,87 @@ from zero_flax.nnx.variables import (
     VariableValue,
 )
 from zero_flax.types import ArrayProtocol, JaxArray, MetadataValue, ensure_array
+
+
+def _where_vjp_rule(
+    graph: LogicalGraph,
+    node: LogicalNode,
+    cotangent: str,
+) -> Tuple[Union[str, UnconnectedGradients], ...]:
+    """Compute 3-operand reverse-mode VJP for ``Where(cond, x, y)``.
+
+    Args:
+        graph: Target reverse-mode ``LogicalGraph``.
+        node: Primal 3-input ``Where`` ``LogicalNode``.
+        cotangent: Upstream output cotangent node ID.
+
+    Returns:
+        3-tuple ``(ZERO, dx_id, dy_id)`` matching ``(cond, x, y)``.
+    """
+    cond_id, x_id, y_id = node.inputs[0], node.inputs[1], node.inputs[2]
+    zero_id = f"where_zero_{uuid.uuid4().hex[:6]}"
+    graph.nodes[zero_id] = LogicalNode(
+        id=zero_id,
+        op_type="Constant",
+        domain="ai.onnx",
+        inputs=[],
+        attributes={"value": 0.0},
+        shape_metadata=(),
+    )
+    dx_raw_id = f"where_dx_{uuid.uuid4().hex[:6]}"
+    graph.nodes[dx_raw_id] = LogicalNode(
+        id=dx_raw_id,
+        op_type="Where",
+        domain="ai.onnx",
+        inputs=[cond_id, cotangent, zero_id],
+        outputs=[dx_raw_id],
+        attributes={},
+        shape_metadata=node.shape_metadata,
+    )
+    dy_raw_id = f"where_dy_{uuid.uuid4().hex[:6]}"
+    graph.nodes[dy_raw_id] = LogicalNode(
+        id=dy_raw_id,
+        op_type="Where",
+        domain="ai.onnx",
+        inputs=[cond_id, zero_id, cotangent],
+        outputs=[dy_raw_id],
+        attributes={},
+        shape_metadata=node.shape_metadata,
+    )
+    dx_id = f"where_bred_x_{uuid.uuid4().hex[:6]}"
+    graph.nodes[dx_id] = LogicalNode(
+        id=dx_id,
+        op_type="BroadcastReduce",
+        domain="ai.onnx",
+        inputs=[dx_raw_id, x_id],
+        outputs=[dx_id],
+        attributes={},
+    )
+    dy_id = f"where_bred_y_{uuid.uuid4().hex[:6]}"
+    graph.nodes[dy_id] = LogicalNode(
+        id=dy_id,
+        op_type="BroadcastReduce",
+        domain="ai.onnx",
+        inputs=[dy_raw_id, y_id],
+        outputs=[dy_id],
+        attributes={},
+    )
+    return (UnconnectedGradients.ZERO, dx_id, dy_id)
+
+
+def _restore_canonical_compiler_vjp_registry() -> None:
+    """Restore official ``ml-switcheroo-compiler`` v0.0.5 VJP witnesses after ``zero_optax`` import."""
+    _VJP_REGISTRY.clear()
+    _DIFFERENTIABLE_OP_WITNESSES.clear()
+    for op_key, witness in CUSTOM_OP_DICTIONARIES.items():
+        _DIFFERENTIABLE_OP_WITNESSES[op_key] = witness
+        if witness.vjp_rule is not None:
+            _VJP_REGISTRY[op_key] = witness.vjp_rule
+    register_vjp("Where")(_where_vjp_rule)
+    register_vjp("where")(_where_vjp_rule)
+
+
+_restore_canonical_compiler_vjp_registry()
 
 PathLike: TypeAlias = Union[str, os.PathLike[str]]
 

@@ -407,6 +407,40 @@ def raise_flax_boundary(res: Result[ZeroFlaxDomainError, _T]) -> _T:
     return res.value
 
 
+def raise_compiler_boundary(res: Result[CompilerDomainError, _T]) -> _T:
+    """Extract an ``Ok`` payload or project an upstream ``CompilerDomainError`` onto a Flax exception.
+
+    Args:
+        res: ``Result[CompilerDomainError, _T]`` returned by ``ml-switcheroo-compiler``.
+
+    Returns:
+        Extracted ``Ok`` value of type ``_T``.
+
+    Raises:
+        Exception: Upstream-compatible Python exception projected from ``CompilerUpstreamDomainFault``.
+    """
+    if isinstance(res, Err):
+        raise_flax_domain_error(CompilerUpstreamDomainFault(res.error))
+    return res.value
+
+
+def raise_ir_boundary(res: Result[IrDomainError, _T]) -> _T:
+    """Extract an ``Ok`` payload or project an upstream ``IrDomainError`` onto a Flax exception.
+
+    Args:
+        res: ``Result[IrDomainError, _T]`` returned by ``ml-switcheroo-ir``.
+
+    Returns:
+        Extracted ``Ok`` value of type ``_T``.
+
+    Raises:
+        Exception: Upstream-compatible Python exception projected from ``IrUpstreamDomainFault``.
+    """
+    if isinstance(res, Err):
+        raise_flax_domain_error(IrUpstreamDomainFault(res.error))
+    return res.value
+
+
 def raise_flax_validation_boundary(
     val: Validation[NonEmpty[ZeroFlaxDomainError], _T],
 ) -> _T:
@@ -449,8 +483,10 @@ __all__ = [
     "ZeroFlaxDomainError",
     "fold_zero_flax_error",
     "format_zero_flax_error",
+    "raise_compiler_boundary",
     "raise_flax_boundary",
     "raise_flax_domain_error",
     "raise_flax_validation_boundary",
+    "raise_ir_boundary",
     "to_flax_exception",
 ]

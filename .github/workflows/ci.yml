@@ -130,6 +130,7 @@ jobs:
       uses: softprops/action-gh-release@v3
       with:
         tag_name: ${{ github.ref_name }}
+        draft: false
         files: |
           dist/*-py3-none-any.whl
         fail_on_unmatched_files: true

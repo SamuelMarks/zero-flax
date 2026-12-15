@@ -54,12 +54,6 @@ from zero_jax.nn import (
     selu as selu,
 )
 from zero_jax.nn import (
-    sigmoid as sigmoid,
-)
-from zero_jax.nn import (
-    silu as silu,
-)
-from zero_jax.nn import (
     soft_sign as soft_sign,
 )
 from zero_jax.nn import (
@@ -71,10 +65,16 @@ from zero_jax.nn import (
 from zero_jax.nn import (
     standardize as standardize,
 )
-from zero_jax.nn import (
-    swish as swish,
-)
 
+from zero_flax._ad_ops import (
+    flax_sigmoid as sigmoid,
+)
+from zero_flax._ad_ops import (
+    flax_silu as silu,
+)
+from zero_flax._ad_ops import (
+    flax_silu as swish,
+)
 from zero_flax.nnx import filterlib as filterlib
 from zero_flax.nnx import rnglib as rnglib
 from zero_flax.nnx import state as state
@@ -92,7 +92,16 @@ from zero_flax.nnx.attention import (
     RoPE as RoPE,
 )
 from zero_flax.nnx.attention import (
+    combine_masks as combine_masks,
+)
+from zero_flax.nnx.attention import (
     dot_product_attention as dot_product_attention,
+)
+from zero_flax.nnx.attention import (
+    make_attention_mask as make_attention_mask,
+)
+from zero_flax.nnx.attention import (
+    make_causal_mask as make_causal_mask,
 )
 from zero_flax.nnx.containers import (
     Dict as Dict,
@@ -287,6 +296,12 @@ from zero_flax.nnx.transforms import (
 from zero_flax.nnx.transforms import (
     Vmap as Vmap,
 )
+from zero_flax.nnx.transforms import (
+    grad as grad,
+)
+from zero_flax.nnx.transforms import (
+    value_and_grad as value_and_grad,
+)
 from zero_flax.types import (
     Array as Array,
 )
@@ -441,11 +456,13 @@ __all__ = [
     "WeightNorm",
     "celu",
     "clone",
+    "combine_masks",
     "dot_product_attention",
     "elu",
     "filterlib",
     "gelu",
     "glu",
+    "grad",
     "hard_sigmoid",
     "hard_silu",
     "hard_swish",
@@ -456,6 +473,8 @@ __all__ = [
     "log_sigmoid",
     "log_softmax",
     "logsumexp",
+    "make_attention_mask",
+    "make_causal_mask",
     "merge",
     "one_hot",
     "relu",
@@ -474,5 +493,6 @@ __all__ = [
     "state",
     "swish",
     "update",
+    "value_and_grad",
     "variables",
 ]

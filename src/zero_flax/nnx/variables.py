@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from typing import ClassVar, Generic, Optional, TypeAlias, TypeVar, Union
 
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
+from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
 from ml_switcheroo_ir import PartitionSpec
 from zero_chex.types import PyTree as ChexPyTree
 from zero_jax import numpy as jnp
@@ -449,9 +450,11 @@ class RngCount(Rng[int]):
             value: Initial integer counter value (or scalar array). Defaults to ``0``.
             **metadata: Optional metadata entries.
         """
-        int_val = (
-            int(value) if isinstance(value, (int, float, bool)) else int(jnp.asarray(value).item())
-        )
+        if isinstance(value, (int, float, bool)):
+            int_val = int(value)
+        else:
+            arr_val = jnp.asarray(value)
+            int_val = 0 if isinstance(arr_val._tensor.data, ProxyTensor) else int(arr_val.item())
         super().__init__(int_val, **metadata)
 
 

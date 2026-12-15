@@ -15,6 +15,13 @@ from ml_switcheroo_compiler.ops.configs import ConvConfig
 from zero_jax import numpy as jnp
 from zero_jax.numpy.lax_numpy import _to_tensor, _wrap
 
+from zero_flax._ad_ops import (
+    ad_broadcast,
+    conv_spatial_ad,
+    embed_lookup,
+    is_currently_tracing,
+    linear_matmul_nd,
+)
 from zero_flax._errors import (
     HyperparameterDomainFault,
     PaddingModeDomainFault,
@@ -533,7 +540,12 @@ class Conv(Module):
         batch_size = 1
         for b_dim in batch_shape:
             batch_size *= b_dim
-        x_batched = jnp.reshape(x, (batch_size, *spatial_shape, in_ch))
+        if len(batch_shape) == 1:
+            x_batched = x
+        elif not has_batch:
+            x_batched = ensure_array(jnp.expand_dims(x, axis=0))
+        else:
+            x_batched = jnp.reshape(x, (batch_size, *spatial_shape, in_ch))
 
         dilated_spatial = tuple(
             max(1, (spatial_shape[i] - 1) * self.input_dilation[i] + 1) for i in range(num_spatial)
@@ -582,22 +594,38 @@ class Conv(Module):
             eff_input_dilation = self.input_dilation
             eff_pads = spatial_pads
 
-        acc = _execute_compiler_conv_general_dilated(
-            x_batched,
-            k,
-            window_strides=self.strides,
-            padding_pairs=eff_pads,
-            lhs_dilation=eff_input_dilation,
-            rhs_dilation=self.kernel_dilation,
-            feature_group_count=self.feature_group_count,
-        )
+        if is_currently_tracing():
+            acc = conv_spatial_ad(
+                x_batched,
+                k,
+                strides=self.strides,
+                padding_pairs=eff_pads,
+                lhs_dilation=eff_input_dilation,
+                kernel_dilation=self.kernel_dilation,
+                feature_group_count=self.feature_group_count,
+            )
+        else:
+            acc = _execute_compiler_conv_general_dilated(
+                x_batched,
+                k,
+                window_strides=self.strides,
+                padding_pairs=eff_pads,
+                lhs_dilation=eff_input_dilation,
+                rhs_dilation=self.kernel_dilation,
+                feature_group_count=self.feature_group_count,
+            )
 
         if b_raw is not None:
-            acc = acc + b_raw
+            acc = acc + ad_broadcast(b_raw, acc.shape)
 
         if self.preferred_element_type is not None:
             acc = ensure_array(acc, dtype=self.preferred_element_type)
 
+        if len(batch_shape) == 1:
+            return acc
+        if not has_batch:
+            res_unbatched: JaxArray = acc[0]
+            return res_unbatched
         out_spatial = acc.shape[1:-1]
         final_shape = (*batch_shape, *out_spatial, self.out_features)
         return jnp.reshape(acc, final_shape)
@@ -805,7 +833,12 @@ class ConvTranspose(Module):
         batch_size = 1
         for b_dim in batch_shape:
             batch_size *= b_dim
-        x_batched = jnp.reshape(x, (batch_size, *spatial_shape, in_ch))
+        if len(batch_shape) == 1:
+            x_batched = x
+        elif not has_batch:
+            x_batched = ensure_array(jnp.expand_dims(x, axis=0))
+        else:
+            x_batched = jnp.reshape(x, (batch_size, *spatial_shape, in_ch))
 
         spatial_pads, is_circular = _resolve_spatial_pads(
             spatial_shape,
@@ -836,18 +869,29 @@ class ConvTranspose(Module):
             eff_strides = self.strides
             eff_pads = spatial_pads
 
-        acc = _execute_compiler_conv_general_dilated(
-            x_batched,
-            k_eff,
-            window_strides=(1,) * num_spatial,
-            padding_pairs=eff_pads,
-            lhs_dilation=eff_strides,
-            rhs_dilation=self.kernel_dilation,
-            feature_group_count=1,
-        )
+        if is_currently_tracing():
+            acc = conv_spatial_ad(
+                x_batched,
+                k_eff,
+                strides=(1,) * num_spatial,
+                padding_pairs=eff_pads,
+                lhs_dilation=eff_strides,
+                kernel_dilation=self.kernel_dilation,
+                feature_group_count=1,
+            )
+        else:
+            acc = _execute_compiler_conv_general_dilated(
+                x_batched,
+                k_eff,
+                window_strides=(1,) * num_spatial,
+                padding_pairs=eff_pads,
+                lhs_dilation=eff_strides,
+                rhs_dilation=self.kernel_dilation,
+                feature_group_count=1,
+            )
 
         if b_raw is not None:
-            acc = acc + b_raw
+            acc = acc + ad_broadcast(b_raw, acc.shape)
 
         if self.preferred_element_type is not None:
             acc = ensure_array(acc, dtype=self.preferred_element_type)
@@ -932,8 +976,7 @@ class Embed(Module):
         table = ensure_array(self.embedding.value, dtype=self.dtype)
         if self.promote_dtype is not None:
             table = self.promote_dtype(table, dtype=self.dtype)[0]
-        res: JaxArray = table[idx]
-        return res
+        return embed_lookup(table, idx)
 
     def attend(self, query: ArrayLike) -> JaxArray:
         """Compute logit similarity scores between ``query`` and the embedding table ($Q E^T$).
@@ -952,7 +995,7 @@ class Embed(Module):
         if self.promote_dtype is not None:
             promoted = self.promote_dtype(q, table, dtype=self.dtype)
             q, table = promoted[0], promoted[1]
-        res: JaxArray = jnp.dot(q, jnp.transpose(table))
+        res: JaxArray = linear_matmul_nd(q, ensure_array(jnp.transpose(table)))
         return res
 
 

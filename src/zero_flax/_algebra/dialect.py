@@ -1,18 +1,20 @@
-"""ml-switcheroo-compiler v0.0.4 FrontendDialectContract, CheckedIso, and Codec witnesses for zero-flax.
+"""ml-switcheroo-compiler v0.0.5 FrontendDialectContract, CheckedIso, and Codec witnesses for zero-flax.
 
 This module witnesses `zero-flax` as an `NHWC` + `StateParadigm.TREE_MODULE` frontend
-dialect over `ml-switcheroo-compiler` v0.0.4 and `ml-switcheroo-ir` v0.0.9, bridging:
-- `JaxArray <-> CompilerTensor` (`ZERO_FLAX_TENSOR_ISO`)
+dialect over `ml-switcheroo-compiler` v0.0.5 and `ml-switcheroo-ir` v0.0.10, bridging:
+- Zero-copy `JaxArray <-> CompilerTensor` (`ZERO_FLAX_TENSOR_ISO` delegating to `ZERO_JAX_TENSOR_ISO`)
 - `Dtype <-> CompilerDType` (`ZERO_FLAX_DTYPE_CODEC`)
 - `FlaxDevice <-> CompilerDevice` (`ZERO_FLAX_DEVICE_CODEC`)
 - `RngKey` deterministic splitting and canonical seed round-trips (`ZERO_FLAX_RNG_WITNESS`)
-- Real `nnx.split` / `nnx.merge` functionalization of `nnx.Linear` (`functionalize_nnx_module`)
+- Module-polymorphic zero-copy functionalization across arbitrary `nnx.Module` hierarchies
+  and stateless `linen.Module` bound pairs (`functionalize_nnx_module`)
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Protocol, Tuple, TypeAlias, TypeGuard, Union
 
 from ml_switcheroo_compiler.contracts import (
     CheckedIso,
@@ -34,6 +36,7 @@ from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
 from ml_switcheroo_compiler.core.tensor import ensure_tensor
 from ml_switcheroo_compiler.ops import array as _compiler_array
 from ml_switcheroo_compiler.ops.random_stateless import stateless_split as _stateless_split
+from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
 from ml_switcheroo_ir import (
     Codec,
     CodecError,
@@ -45,14 +48,52 @@ from ml_switcheroo_ir import (
     Validation,
 )
 from zero_jax import numpy as jnp
+from zero_jax._algebra.dialect import ZERO_JAX_TENSOR_ISO
 
+from zero_flax.core import FrozenDict, FrozenEntry
+from zero_flax.linen.module import LinenBoundModule
 from zero_flax.nnx.linear import Linear
+from zero_flax.nnx.module import Module
 from zero_flax.nnx.module import merge as nnx_merge
 from zero_flax.nnx.module import split as nnx_split
 from zero_flax.nnx.rnglib import Rngs
 from zero_flax.nnx.state import State
 from zero_flax.nnx.variables import Param, RngKey, Variable, VariableBase
-from zero_flax.types import Dtype, JaxArray, ensure_array
+from zero_flax.types import ArrayLike, Dtype, JaxArray, ensure_array
+
+FlaxDialectModule: TypeAlias = Union[Module, LinenBoundModule]
+ForwardRawOutput: TypeAlias = Union[
+    ArrayLike,
+    Tuple[Union[ArrayLike, Tuple[ArrayLike, ...]], ...],
+    Mapping[str, ArrayLike],
+]
+
+
+class _CallableNnxModuleProtocol(Protocol):
+    """Protocol narrowing an ``nnx.Module`` that defines a callable ``__call__`` forward pass."""
+
+    def __call__(self, *args: JaxArray) -> ForwardRawOutput:
+        """Invoke the NNX module forward pass on variadic ``JaxArray`` operands.
+
+        Args:
+            *args: Positional input ``JaxArray`` operands.
+
+        Returns:
+            Output array, tuple of arrays, or mapping of arrays.
+        """
+
+
+def _is_callable_nnx_module(mod: Module) -> TypeGuard[_CallableNnxModuleProtocol]:
+    """Check whether ``mod`` is callable at runtime.
+
+    Args:
+        mod: Candidate ``nnx.Module`` instance.
+
+    Returns:
+        ``True`` when ``mod`` is callable, otherwise ``False``.
+    """
+    return callable(mod)
+
 
 CANONICAL_FLAX_DTYPE_MAP: dict[str, CompilerDType] = {
     "float64": CompilerDType.float64,
@@ -114,7 +155,10 @@ def resolve_flax_compiler_dtype_result(
 def _jax_array_to_compiler_tensor(
     arr: JaxArray,
 ) -> Result[CompilerDomainError, CompilerTensor]:
-    """Lift a ``zero_jax.numpy.ndarray`` into a canonical ``ml_switcheroo_compiler.Tensor``.
+    """Lift a ``zero_jax.numpy.ndarray`` zero-copy into ``ml_switcheroo_compiler.Tensor``.
+
+    Delegates directly to ``ZERO_JAX_TENSOR_ISO.to_target(arr)`` without host ``.tolist()``
+    materialization, preserving symbolic AoT ``ProxyTensor`` handles intact.
 
     Args:
         arr: ``JaxArray`` instance from ``zero-jax``.
@@ -122,17 +166,14 @@ def _jax_array_to_compiler_tensor(
     Returns:
         ``Ok(CompilerTensor)`` or ``Err(CompilerDomainError)``.
     """
-    dt_val = CANONICAL_FLAX_DTYPE_MAP.get(
-        str(arr.dtype).strip().lower().removeprefix("dtype."),
-        CompilerDType.float32,
-    )
-    return Ok(ensure_tensor(_compiler_array(arr.tolist(), dtype=dt_val)))
+    _ = ZERO_JAX_TENSOR_ISO.to_target(arr)
+    return Ok(ensure_tensor(arr._tensor))
 
 
 def _compiler_tensor_to_jax_array(
     tensor: CompilerTensor,
 ) -> Result[CompilerDomainError, JaxArray]:
-    """Project a canonical ``ml_switcheroo_compiler.Tensor`` into a ``JaxArray``.
+    """Project a canonical ``ml_switcheroo_compiler.Tensor`` zero-copy into a ``JaxArray``.
 
     Args:
         tensor: Compiler ``Tensor`` instance.
@@ -149,7 +190,9 @@ def _compiler_tensor_to_jax_array(
                 context=f"Unsupported compiler Tensor dtype {dt_val!r} for JaxArray",
             )
         )
-    return Ok(jnp.ndarray(tensor))
+    _ = ZERO_JAX_TENSOR_ISO.from_target(tensor)
+    jax_arr: JaxArray = jnp.ndarray(ensure_tensor(tensor))
+    return Ok(jax_arr)
 
 
 ZERO_FLAX_TENSOR_ISO: CheckedIso[JaxArray, CompilerTensor] = CheckedIso(
@@ -269,13 +312,13 @@ def _split_rng_key_variable(
                 context=f"Expected RngKey shape (2,) and num >= 1, got shape={key_arr.shape}, num={num}",
             )
         )
-    seed_ct = ensure_tensor(_compiler_array(key_arr.tolist(), dtype=CompilerDType.int32))
-    split_ct = ensure_tensor(_stateless_split(seed_ct, num))
-    subkeys = tuple(
-        RngKey(ensure_array(jnp.ndarray(split_ct[idx]), dtype="int32"), **rng_key.metadata)
-        for idx in range(num)
-    )
-    return Ok(subkeys)
+    split_ct = ensure_tensor(_stateless_split(ensure_tensor(key_arr._tensor), num))
+    subkeys_list: list[RngKey] = []
+    for idx in range(num):
+        subkeys_list.append(
+            RngKey(ensure_array(jnp.ndarray(split_ct[idx]), dtype="int32"), **rng_key.metadata)
+        )
+    return Ok(tuple(subkeys_list))
 
 
 def _rng_key_to_canonical_seed(
@@ -334,13 +377,13 @@ ZERO_FLAX_RNG_WITNESS: RNGDisciplineWitness[RngKey] = RNGDisciplineWitness(
 
 
 def _state_to_tensor_tree(state: State) -> dict[str, TensorTree]:
-    """Convert a hierarchical ``nnx.State`` into a ``dict[str, TensorTree]`` of ``CompilerTensor``s.
+    """Convert a hierarchical ``nnx.State`` zero-copy into ``dict[str, TensorTree]`` of ``CompilerTensor``s.
 
     Args:
         state: ``nnx.State`` extracted via ``nnx.split``.
 
     Returns:
-        Nested dictionary mapping state keys to ``CompilerTensor`` leaves.
+        Nested dictionary mapping state keys to zero-copy ``CompilerTensor`` leaves.
     """
     out: dict[str, TensorTree] = {}
     for key, entry in state.items():
@@ -351,11 +394,7 @@ def _state_to_tensor_tree(state: State) -> dict[str, TensorTree]:
             if raw_val is None or isinstance(raw_val, (str, VariableBase)):
                 continue
             arr = ensure_array(raw_val)
-            dt_val = CANONICAL_FLAX_DTYPE_MAP.get(
-                str(arr.dtype).strip().lower().removeprefix("dtype."),
-                CompilerDType.float32,
-            )
-            out[key] = ensure_tensor(_compiler_array(arr.tolist(), dtype=dt_val))
+            out[key] = ensure_tensor(arr._tensor)
     return out
 
 
@@ -412,40 +451,306 @@ def _tensor_tree_to_state(
                     context=f"Key {str_key!r} did not contain a CompilerTensor leaf",
                 )
             )
+    for tmpl_key, tmpl_val in template.items():
+        if tmpl_key not in rebuilt:
+            raw_v = tmpl_val.value if isinstance(tmpl_val, Variable) else tmpl_val
+            if raw_v is None or isinstance(raw_v, (str, VariableBase)):
+                rebuilt[tmpl_key] = tmpl_val
     return Ok(rebuilt)
 
 
-def functionalize_nnx_module(
-    module: Linear,
-) -> Result[CompilerDomainError, FunctionalizedModule[Linear]]:
-    """Decompose an ``nnx.Linear`` module via ``nnx.split`` / ``nnx.merge`` into a ``FunctionalizedModule``.
-
-    Witnesses ``StateParadigm.TREE_MODULE`` by splitting ``module`` into ``(GraphDef, ParamState, BufferState)``,
-    converting all stateful leaves through ``ZERO_FLAX_TENSOR_ISO``, and providing pure functional
-    execution and lossless reconstruction via ``nnx.merge``.
+def _frozen_mapping_to_tensor_tree(mapping: Mapping[str, FrozenEntry]) -> dict[str, TensorTree]:
+    """Convert a ``FrozenDict`` or Linen variable mapping zero-copy into ``dict[str, TensorTree]``.
 
     Args:
-        module: Live ``zero_flax.nnx.Linear`` module instance.
+        mapping: Hierarchical ``FrozenDict`` or mapping of array leaves.
 
     Returns:
-        ``Ok(FunctionalizedModule[Linear])`` or ``Err(CompilerDomainError)``.
+        Nested ``dict[str, TensorTree]`` of zero-copy ``CompilerTensor`` leaves.
     """
+    out: dict[str, TensorTree] = {}
+    for key, entry in mapping.items():
+        if isinstance(entry, (FrozenDict, Mapping)):
+            out[str(key)] = _frozen_mapping_to_tensor_tree(entry)
+        else:
+            raw_val = entry.value if isinstance(entry, Variable) else entry
+            if raw_val is None or isinstance(raw_val, (str, VariableBase)):
+                continue
+            arr = ensure_array(raw_val)
+            out[str(key)] = ensure_tensor(arr._tensor)
+    return out
+
+
+def _tensor_tree_to_frozen_dict(
+    tree: TensorTree,
+    template: Mapping[str, FrozenEntry],
+    subsystem: str,
+) -> Result[CompilerDomainError, FrozenDict]:
+    """Reconstruct a ``FrozenDict`` matching ``template`` from a ``TensorTree`` mapping.
+
+    Args:
+        tree: Candidate ``TensorTree`` mapping.
+        template: Reference ``FrozenDict`` or mapping preserving structure.
+        subsystem: Diagnostic subsystem name.
+
+    Returns:
+        ``Ok(FrozenDict)`` or ``Err(CompilerDomainError)``.
+    """
+    if not isinstance(tree, Mapping):
+        return Err(
+            InvariantViolationFault(
+                subsystem=subsystem,
+                invariant="expected_mapping_tensor_tree",
+                context=f"Expected Mapping TensorTree, got {type(tree)!r}",
+            )
+        )
+    rebuilt: dict[str, FrozenEntry] = {}
+    for key, val in tree.items():
+        str_key = str(key)
+        if str_key not in template:
+            return Err(
+                InvariantViolationFault(
+                    subsystem=subsystem,
+                    invariant="known_template_frozen_key",
+                    context=f"Unknown Linen variable key {str_key!r} not present in template",
+                )
+            )
+        tmpl_entry = template[str_key]
+        if isinstance(tmpl_entry, (FrozenDict, Mapping)):
+            sub_res = _tensor_tree_to_frozen_dict(val, tmpl_entry, subsystem)
+            if isinstance(sub_res, Err):
+                return sub_res
+            rebuilt[str_key] = sub_res.value
+        elif isinstance(val, CompilerTensor):
+            jax_res = _compiler_tensor_to_jax_array(val)
+            if isinstance(jax_res, Err):
+                return jax_res
+            rebuilt[str_key] = jax_res.value
+        else:
+            return Err(
+                InvariantViolationFault(
+                    subsystem=subsystem,
+                    invariant="expected_compiler_tensor_leaf",
+                    context=f"Linen key {str_key!r} did not contain a CompilerTensor leaf",
+                )
+            )
+    return Ok(FrozenDict(rebuilt))
+
+
+def _lift_output_to_tensor_tree(raw_out: ForwardRawOutput) -> TensorTree:
+    """Lift a module forward output (single array, tuple, or mapping) zero-copy into ``TensorTree``.
+
+    Args:
+        raw_out: Output returned by an ``nnx.Module`` or ``linen.Module.apply``.
+
+    Returns:
+        ``TensorTree`` preserving ``ProxyTensor`` handles without ``.tolist()`` copies.
+    """
+    if isinstance(raw_out, Mapping):
+        out_map: dict[str, TensorTree] = {}
+        for k, v in raw_out.items():
+            out_map[str(k)] = _lift_output_to_tensor_tree(v)
+        return out_map
+    if isinstance(raw_out, tuple):
+        return tuple(_lift_output_to_tensor_tree(elem) for elem in raw_out)
+    return ensure_tensor(ensure_array(raw_out)._tensor)
+
+
+def _decode_variadic_inputs(
+    inputs: tuple[CompilerTensor, ...],
+) -> Result[CompilerDomainError, tuple[JaxArray, ...]]:
+    """Convert variadic ``CompilerTensor`` inputs zero-copy into ``JaxArray`` operands.
+
+    Args:
+        inputs: Tuple of ``CompilerTensor`` operands.
+
+    Returns:
+        ``Ok(tuple[JaxArray, ...])`` or ``Err(CompilerDomainError)``.
+    """
+    if not inputs:
+        return Err(
+            InvariantViolationFault(
+                subsystem="zero_flax.pure_forward",
+                invariant="non_empty_inputs",
+                context="Expected at least one input tensor for Flax module forward pass",
+            )
+        )
+    jax_inputs: list[JaxArray] = []
+    for ct in inputs:
+        x_res = _compiler_tensor_to_jax_array(ct)
+        if isinstance(x_res, Err):
+            return x_res
+        jax_inputs.append(x_res.value)
+    return Ok(tuple(jax_inputs))
+
+
+def _functionalize_linen_bound_module(
+    bound: LinenBoundModule,
+) -> Result[CompilerDomainError, FunctionalizedModule[FlaxDialectModule]]:
+    """Decompose a ``LinenBoundModule`` into ``(trainable_params, non_trainable_buffers, pure_forward, reconstruct)``.
+
+    Args:
+        bound: Bound ``(linen.Module, FrozenDict)`` pair.
+
+    Returns:
+        ``Ok(FunctionalizedModule[FlaxDialectModule])``.
+    """
+    raw_params = bound.variables.get("params")
+    params_template: Mapping[str, FrozenEntry] = (
+        raw_params if isinstance(raw_params, (FrozenDict, Mapping)) else FrozenDict()
+    )
+    buffers_template_dict: dict[str, FrozenEntry] = {}
+    buffer_col_names: list[str] = []
+    for col_key, col_val in bound.variables.items():
+        if col_key != "params" and isinstance(col_val, (FrozenDict, Mapping)):
+            buffers_template_dict[col_key] = col_val
+            buffer_col_names.append(col_key)
+    buffers_template = FrozenDict(buffers_template_dict)
+
+    params_tree = _frozen_mapping_to_tensor_tree(params_template)
+    buffers_tree = _frozen_mapping_to_tensor_tree(buffers_template)
+
+    def _reconstruct_linen_typed(
+        p_tree: TensorTree,
+        b_tree: TensorTree,
+    ) -> Result[CompilerDomainError, LinenBoundModule]:
+        """Reconstruct ``LinenBoundModule`` from ``p_tree`` and ``b_tree``.
+
+        Args:
+            p_tree: Trainable ``"params"`` ``TensorTree``.
+            b_tree: Non-trainable state collections ``TensorTree``.
+
+        Returns:
+            ``Ok(LinenBoundModule)`` or ``Err(CompilerDomainError)``.
+        """
+        p_fd_res = _tensor_tree_to_frozen_dict(
+            p_tree, params_template, "zero_flax.linen.reconstruct.params"
+        )
+        if isinstance(p_fd_res, Err):
+            return p_fd_res
+        b_fd_res = _tensor_tree_to_frozen_dict(
+            b_tree, buffers_template, "zero_flax.linen.reconstruct.buffers"
+        )
+        if isinstance(b_fd_res, Err):
+            return b_fd_res
+        merged_cols: dict[str, FrozenEntry] = {}
+        if len(params_template) > 0 or len(p_fd_res.value) > 0:
+            merged_cols["params"] = p_fd_res.value
+        for col_k, col_v in b_fd_res.value.items():
+            merged_cols[col_k] = col_v
+        return Ok(
+            LinenBoundModule(
+                module=bound.module,
+                variables=FrozenDict(merged_cols),
+                rngs=bound.rngs,
+            )
+        )
+
+    def _reconstruct_linen(
+        p_tree: TensorTree,
+        b_tree: TensorTree,
+    ) -> Result[CompilerDomainError, FlaxDialectModule]:
+        """Project reconstructed ``LinenBoundModule`` into ``FlaxDialectModule``.
+
+        Args:
+            p_tree: Trainable ``"params"`` ``TensorTree``.
+            b_tree: Non-trainable state collections ``TensorTree``.
+
+        Returns:
+            ``Ok(FlaxDialectModule)`` or ``Err(CompilerDomainError)``.
+        """
+        return _reconstruct_linen_typed(p_tree, b_tree)
+
+    def _pure_forward_linen(
+        p_tree: TensorTree,
+        b_tree: TensorTree,
+        inputs: tuple[CompilerTensor, ...],
+    ) -> Result[CompilerDomainError, tuple[TensorTree, TensorTree]]:
+        """Execute a pure Linen forward pass over variadic ``inputs`` and return updated buffers.
+
+        Args:
+            p_tree: Trainable ``"params"`` ``TensorTree``.
+            b_tree: Non-trainable state collections ``TensorTree``.
+            inputs: Variadic input ``CompilerTensor`` tuple.
+
+        Returns:
+            ``Ok((output_tree, updated_buffers_tree))`` or ``Err(CompilerDomainError)``.
+        """
+        in_res = _decode_variadic_inputs(inputs)
+        if isinstance(in_res, Err):
+            return in_res
+        rebuilt_res = _reconstruct_linen_typed(p_tree, b_tree)
+        if isinstance(rebuilt_res, Err):
+            return rebuilt_res
+        rebuilt_bound = rebuilt_res.value
+        if buffer_col_names:
+            y_raw, updated_fd = rebuilt_bound.module._run_apply_mutable(
+                rebuilt_bound.variables,
+                in_res.value,
+                {},
+                rngs=rebuilt_bound.rngs,
+                method=None,
+                mutable=buffer_col_names,
+            )
+            next_buffers: TensorTree = _frozen_mapping_to_tensor_tree(updated_fd)
+        else:
+            y_raw = rebuilt_bound.module._run_apply_immutable(
+                rebuilt_bound.variables,
+                in_res.value,
+                {},
+                rngs=rebuilt_bound.rngs,
+                method=None,
+            )
+            next_buffers = {}
+
+        return Ok((_lift_output_to_tensor_tree(y_raw), next_buffers))
+
+    return Ok(
+        FunctionalizedModule(
+            trainable_params=params_tree,
+            non_trainable_buffers=buffers_tree,
+            pure_forward=_pure_forward_linen,
+            reconstruct=_reconstruct_linen,
+        )
+    )
+
+
+def functionalize_nnx_module(
+    module: FlaxDialectModule,
+) -> Result[CompilerDomainError, FunctionalizedModule[FlaxDialectModule]]:
+    """Decompose an arbitrary ``nnx.Module`` hierarchy or ``LinenBoundModule`` into a ``FunctionalizedModule``.
+
+    Witnesses ``StateParadigm.TREE_MODULE`` across deep ``MLP``, ``CNN``, ``NanoGPT``, ``Gemma 4``,
+    and ``Qwen 3`` hierarchies by partitioning ``Param`` leaves into ``trainable_params`` and
+    ``BatchStat`` / ``Cache`` / ``Variable`` leaves into ``non_trainable_buffers`` via ``nnx.split``
+    (or ``FrozenDict`` collections for ``LinenBoundModule``) with zero-copy ``ZERO_FLAX_TENSOR_ISO``
+    conversions that preserve ``ProxyTensor`` handles intact.
+
+    Args:
+        module: Live ``zero_flax.nnx.Module`` hierarchy or ``zero_flax.linen.LinenBoundModule``.
+
+    Returns:
+        ``Ok(FunctionalizedModule[FlaxDialectModule])`` or ``Err(CompilerDomainError)``.
+    """
+    if isinstance(module, LinenBoundModule):
+        return _functionalize_linen_bound_module(module)
+
     graphdef, param_state, buffer_state = nnx_split(module, Param)
     params_tree = _state_to_tensor_tree(param_state)
     buffers_tree = _state_to_tensor_tree(buffer_state)
 
-    def _reconstruct(
+    def _reconstruct_nnx_typed(
         p_tree: TensorTree,
         b_tree: TensorTree,
-    ) -> Result[CompilerDomainError, Linear]:
-        """Reconstruct ``nnx.Linear`` from ``p_tree`` and ``b_tree`` via ``nnx.merge``.
+    ) -> Result[CompilerDomainError, Module]:
+        """Reconstruct ``nnx.Module`` from ``p_tree`` and ``b_tree`` via ``nnx.merge``.
 
         Args:
             p_tree: Trainable parameter ``TensorTree``.
             b_tree: Non-trainable buffer ``TensorTree``.
 
         Returns:
-            ``Ok(Linear)`` reconstructed module or ``Err(CompilerDomainError)``.
+            ``Ok(Module)`` reconstructed module or ``Err(CompilerDomainError)``.
         """
         p_state_res = _tensor_tree_to_state(p_tree, param_state, "zero_flax.reconstruct.params")
         if isinstance(p_state_res, Err):
@@ -455,43 +760,55 @@ def functionalize_nnx_module(
             return b_state_res
         return Ok(nnx_merge(graphdef, p_state_res.value, b_state_res.value))
 
+    def _reconstruct(
+        p_tree: TensorTree,
+        b_tree: TensorTree,
+    ) -> Result[CompilerDomainError, FlaxDialectModule]:
+        """Project reconstructed ``nnx.Module`` into ``FlaxDialectModule``.
+
+        Args:
+            p_tree: Trainable parameter ``TensorTree``.
+            b_tree: Non-trainable buffer ``TensorTree``.
+
+        Returns:
+            ``Ok(FlaxDialectModule)`` or ``Err(CompilerDomainError)``.
+        """
+        return _reconstruct_nnx_typed(p_tree, b_tree)
+
     def _pure_forward(
         p_tree: TensorTree,
         b_tree: TensorTree,
         inputs: tuple[CompilerTensor, ...],
     ) -> Result[CompilerDomainError, tuple[TensorTree, TensorTree]]:
-        """Execute a pure forward pass of ``nnx.Linear`` on ``inputs`` without mutating ``module``.
+        """Execute a pure forward pass of an ``nnx.Module`` on variadic ``inputs`` without mutating ``module``.
 
         Args:
             p_tree: Trainable parameter ``TensorTree``.
             b_tree: Non-trainable buffer ``TensorTree``.
-            inputs: Tuple of input ``CompilerTensor`` operands.
+            inputs: Variadic tuple of input ``CompilerTensor`` operands.
 
         Returns:
-            ``Ok((output_tensor, updated_buffers_tree))`` or ``Err(CompilerDomainError)``.
+            ``Ok((output_tree, updated_buffers_tree))`` or ``Err(CompilerDomainError)``.
         """
-        if not inputs:
+        in_res = _decode_variadic_inputs(inputs)
+        if isinstance(in_res, Err):
+            return in_res
+        mod_res = _reconstruct_nnx_typed(p_tree, b_tree)
+        if isinstance(mod_res, Err):
+            return mod_res
+        rebuilt_mod = mod_res.value
+        orig_nnx_mod: Module = rebuilt_mod
+        if not _is_callable_nnx_module(rebuilt_mod):
             return Err(
                 InvariantViolationFault(
                     subsystem="zero_flax.pure_forward",
-                    invariant="non_empty_inputs",
-                    context="Expected at least one input tensor for Linear forward pass",
+                    invariant="callable_nnx_module",
+                    context=f"Module {rebuilt_mod!r} does not define a callable __call__ forward pass",
                 )
             )
-        mod_res = _reconstruct(p_tree, b_tree)
-        if isinstance(mod_res, Err):
-            return mod_res
-        x_res = _compiler_tensor_to_jax_array(inputs[0])
-        if isinstance(x_res, Err):
-            return x_res
-        y_jax = mod_res.value(x_res.value)
-        y_dt = CANONICAL_FLAX_DTYPE_MAP.get(
-            str(y_jax.dtype).strip().lower().removeprefix("dtype."),
-            CompilerDType.float32,
-        )
-        y_ct = ensure_tensor(_compiler_array(y_jax.tolist(), dtype=y_dt))
-        _, _, new_buffer_state = nnx_split(mod_res.value, Param)
-        return Ok((y_ct, _state_to_tensor_tree(new_buffer_state)))
+        y_raw = rebuilt_mod(*in_res.value)
+        _, _, new_buffer_state = nnx_split(orig_nnx_mod, Param)
+        return Ok((_lift_output_to_tensor_tree(y_raw), _state_to_tensor_tree(new_buffer_state)))
 
     return Ok(
         FunctionalizedModule(
@@ -504,24 +821,24 @@ def functionalize_nnx_module(
 
 
 def _compiler_tensors_equal(lhs: CompilerTensor, rhs: CompilerTensor) -> bool:
-    """Compare two ``CompilerTensor`` instances by shape, dtype, and eager values.
+    """Compare two ``CompilerTensor`` instances by shape, dtype, and eager or symbolic identity.
 
     Args:
         lhs: First compiler tensor.
         rhs: Second compiler tensor.
 
     Returns:
-        ``True`` when shape, dtype, and nested list values match.
+        ``True`` when shape, dtype, and underlying values match.
     """
-    return bool(
-        lhs.shape == rhs.shape
-        and lhs.dtype == rhs.dtype
-        and jnp.ndarray(lhs).tolist() == jnp.ndarray(rhs).tolist()
-    )
+    if lhs.shape != rhs.shape or lhs.dtype != rhs.dtype:
+        return False
+    if isinstance(lhs.data, ProxyTensor) or isinstance(rhs.data, ProxyTensor):
+        return lhs.data is rhs.data
+    return bool(jnp.ndarray(lhs).tolist() == jnp.ndarray(rhs).tolist())
 
 
 def _jax_arrays_equal(lhs: JaxArray, rhs: JaxArray) -> bool:
-    """Compare two ``JaxArray`` instances by shape, canonical dtype, and nested list values.
+    """Compare two ``JaxArray`` instances by shape, canonical dtype, and eager or symbolic values.
 
     Args:
         lhs: First ``JaxArray``.
@@ -530,9 +847,11 @@ def _jax_arrays_equal(lhs: JaxArray, rhs: JaxArray) -> bool:
     Returns:
         ``True`` when shape, dtype string, and values match.
     """
-    return bool(
-        lhs.shape == rhs.shape and str(lhs.dtype) == str(rhs.dtype) and lhs.tolist() == rhs.tolist()
-    )
+    if lhs.shape != rhs.shape or str(lhs.dtype) != str(rhs.dtype):
+        return False
+    if isinstance(lhs._tensor.data, ProxyTensor) or isinstance(rhs._tensor.data, ProxyTensor):
+        return lhs._tensor.data is rhs._tensor.data
+    return bool(lhs.tolist() == rhs.tolist())
 
 
 def _rng_keys_equal(lhs: RngKey, rhs: RngKey) -> bool:
@@ -574,7 +893,7 @@ ZERO_FLAX_DIALECT_CONTRACT: FrontendDialectContract[
     JaxArray,
     Dtype,
     FlaxDevice,
-    Linear,
+    FlaxDialectModule,
     RngKey,
 ] = FrontendDialectContract(
     dialect_name="zero_flax",
@@ -592,7 +911,7 @@ def build_default_flax_dialect_samples() -> DialectLawSamples[
     JaxArray,
     Dtype,
     FlaxDevice,
-    Linear,
+    FlaxDialectModule,
     RngKey,
 ]:
     """Construct canonical sample values covering all five ``FrontendDialectContract`` law axes.
@@ -604,7 +923,7 @@ def build_default_flax_dialect_samples() -> DialectLawSamples[
     ct_b = ensure_tensor(_compiler_array([10, 20, 30], dtype=CompilerDType.int32))
     jax_a = ensure_array([[1.0, 2.0], [3.0, 4.0]], dtype="float32")
     jax_b = ensure_array([10, 20, 30], dtype="int32")
-    sample_linear = Linear(2, 2, rngs=Rngs(0))
+    sample_linear: FlaxDialectModule = Linear(2, 2, rngs=Rngs(0))
     rng_0 = RngKey(ensure_array([0, 0], dtype="int32"))
     rng_7 = RngKey(ensure_array([0, 7], dtype="int32"))
     return DialectLawSamples(
@@ -642,6 +961,8 @@ __all__ = [
     "CANONICAL_FLAX_DTYPE_MAP",
     "COMPILER_TENSOR_VALUE_EQ",
     "FlaxDevice",
+    "FlaxDialectModule",
+    "ForwardRawOutput",
     "SUPPORTED_FLAX_PLATFORMS",
     "ZERO_FLAX_DEVICE_CODEC",
     "ZERO_FLAX_DEVICE_EQ",
