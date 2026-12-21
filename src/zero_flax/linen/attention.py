@@ -111,7 +111,7 @@ def _merge_heads(attended: JaxArray, total_dim: int) -> JaxArray:
 
 
 class MultiHeadDotProductAttention(Module):
-    """Stateless Linen Multi-Head Dot-Product Attention supporting GQA and QK-LayerNorm/RMSNorm.
+    r"""Stateless Linen Multi-Head Dot-Product Attention supporting GQA and QK-LayerNorm/RMSNorm.
 
     Attributes:
         num_heads: Number of query attention heads.
@@ -127,6 +127,11 @@ class MultiHeadDotProductAttention(Module):
         decode: Whether autoregressive KV-caching in ``"cache"`` is enabled.
         normalize_qk: Whether projected queries and keys are normalized per head.
         qk_norm_type: Normalization type applied when ``normalize_qk=True`` (``"layernorm"`` or ``"rmsnorm"``).
+        use_rotary_embedding: Whether projected queries and keys are rotated with ``RoPE``.
+        rope_theta: Base rotational period $\theta$ for ``RoPE``.
+        qk_norm_epsilon: Numerical stability epsilon for Q/K normalizers.
+        qk_zero_centered_rmsnorm: Whether ``RMSNorm`` Q/K normalizers use ``(1.0 + scale)``.
+        is_causal: Whether lower-triangular causal masking is applied by default.
     """
 
     num_heads: int
@@ -148,6 +153,11 @@ class MultiHeadDotProductAttention(Module):
     decode: bool
     normalize_qk: bool
     qk_norm_type: QKNormKind
+    use_rotary_embedding: bool
+    rope_theta: float
+    qk_norm_epsilon: float
+    qk_zero_centered_rmsnorm: bool
+    is_causal: bool
 
     def __init__(
         self,
@@ -170,9 +180,14 @@ class MultiHeadDotProductAttention(Module):
         decode: bool = False,
         normalize_qk: bool = False,
         qk_norm_type: Union[QKNormKind, str] = "layernorm",
+        use_rotary_embedding: bool = False,
+        rope_theta: float = 10000.0,
+        qk_norm_epsilon: float = 1e-6,
+        qk_zero_centered_rmsnorm: bool = False,
+        is_causal: bool = False,
         name: Optional[str] = None,
     ) -> None:
-        """Initialize a stateless Linen ``MultiHeadDotProductAttention`` layer.
+        r"""Initialize a stateless Linen ``MultiHeadDotProductAttention`` layer.
 
         Args:
             num_heads: Number of query attention heads.
@@ -194,6 +209,11 @@ class MultiHeadDotProductAttention(Module):
             decode: Whether autoregressive single-step KV-cache decoding is active.
             normalize_qk: Whether to normalize projected queries and keys per head.
             qk_norm_type: Normalization variant (``"layernorm"`` or ``"rmsnorm"``).
+            use_rotary_embedding: Whether to apply ``RoPE`` to projected queries and keys.
+            rope_theta: Base rotational period $\theta$ when ``use_rotary_embedding=True``.
+            qk_norm_epsilon: Numerical stability epsilon for ``query_ln`` and ``key_ln``.
+            qk_zero_centered_rmsnorm: Whether ``RMSNorm`` Q/K normalizers use ``(1.0 + scale)``.
+            is_causal: Whether to apply a lower-triangular causal attention mask by default.
             name: Optional explicit module scope name.
 
         Raises:
@@ -254,6 +274,11 @@ class MultiHeadDotProductAttention(Module):
         self.decode = bool(decode)
         self.normalize_qk = bool(normalize_qk)
         self.qk_norm_type = "rmsnorm" if qk_norm_type == "rmsnorm" else "layernorm"
+        self.use_rotary_embedding = bool(use_rotary_embedding)
+        self.rope_theta = float(rope_theta)
+        self.qk_norm_epsilon = float(qk_norm_epsilon)
+        self.qk_zero_centered_rmsnorm = bool(qk_zero_centered_rmsnorm)
+        self.is_causal = bool(is_causal)
 
     @compact
     def __call__(
@@ -265,6 +290,8 @@ class MultiHeadDotProductAttention(Module):
         mask: Optional[ArrayLike] = None,
         deterministic: Optional[bool] = None,
         decode: Optional[bool] = None,
+        positions: Optional[ArrayLike] = None,
+        is_causal: Optional[bool] = None,
     ) -> JaxArray:
         """Compute multi-head dot-product attention over ``(inputs_q, inputs_k, inputs_v)``.
 
@@ -275,6 +302,8 @@ class MultiHeadDotProductAttention(Module):
             mask: Optional boolean attention mask.
             deterministic: Optional override for ``self.deterministic``.
             decode: Optional override for ``self.decode``.
+            positions: Optional explicit rotary position indices forwarded when ``use_rotary_embedding=True``.
+            is_causal: Optional override for ``self.is_causal``.
 
         Returns:
             Output ``JaxArray`` of shape ``(*inputs_q.shape[:-1], out_features)``.
@@ -351,28 +380,39 @@ class MultiHeadDotProductAttention(Module):
         if self.normalize_qk:
             if self.qk_norm_type == "rmsnorm":
                 q_proj = RMSNorm(
+                    epsilon=self.qk_norm_epsilon,
                     dtype=self.dtype,
                     param_dtype=self.param_dtype,
+                    zero_centered=self.qk_zero_centered_rmsnorm,
                     name="query_ln",
                 )(q_proj)
                 k_proj = RMSNorm(
+                    epsilon=self.qk_norm_epsilon,
                     dtype=self.dtype,
                     param_dtype=self.param_dtype,
+                    zero_centered=self.qk_zero_centered_rmsnorm,
                     name="key_ln",
                 )(k_proj)
             else:
                 q_proj = LayerNorm(
+                    epsilon=self.qk_norm_epsilon,
                     dtype=self.dtype,
                     param_dtype=self.param_dtype,
                     use_bias=False,
                     name="query_ln",
                 )(q_proj)
                 k_proj = LayerNorm(
+                    epsilon=self.qk_norm_epsilon,
                     dtype=self.dtype,
                     param_dtype=self.param_dtype,
                     use_bias=False,
                     name="key_ln",
                 )(k_proj)
+
+        if self.use_rotary_embedding:
+            rope_mod = RoPE(theta=self.rope_theta, name="rope")
+            q_proj = rope_mod(q_proj, positions=positions)
+            k_proj = rope_mod(k_proj, positions=positions)
 
         do_decode = bool(decode if decode is not None else self.decode)
         if do_decode:
@@ -411,6 +451,7 @@ class MultiHeadDotProductAttention(Module):
             if (deterministic is None and self.deterministic is None)
             else (deterministic if deterministic is not None else self.deterministic)
         )
+        eff_causal = bool(self.is_causal if is_causal is None else is_causal) and not do_decode
         drop_key = self.make_rng("dropout") if (not det and self.dropout_rate > 0.0) else None
 
         if self.attention_fn is not None:
@@ -440,6 +481,7 @@ class MultiHeadDotProductAttention(Module):
                 deterministic=det,
                 dtype=self.dtype,
                 precision=self.precision,
+                is_causal=eff_causal,
             )
 
         merged = _merge_heads(attn_heads, qkv_dim)
@@ -575,10 +617,13 @@ class RoPE(Module):
         return rope_concat_last_axis([rot_x1, rot_x2], 2 * half_dim)
 
 
+RotaryEmbedding = RoPE
+
 __all__ = [
     "MultiHeadAttention",
     "MultiHeadDotProductAttention",
     "RoPE",
+    "RotaryEmbedding",
     "combine_masks",
     "dot_product_attention",
     "linear_matmul_nd",

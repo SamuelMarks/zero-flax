@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from typing import Union
 
@@ -10,6 +12,7 @@ import zero_chex
 import zero_optax
 import zero_orbax.checkpoint as ocp
 from ml_switcheroo_compiler.core.tensor import Tensor
+from ml_switcheroo_compiler.transforms.autodiff_rules.vjp_registry import _VJP_REGISTRY
 from zero_chex._src.tree_util import tree_leaves as chex_tree_leaves
 from zero_jax import numpy as jnp
 from zero_optax._tree import asarray as optax_asarray
@@ -485,3 +488,33 @@ def test_nnx_optimizer_all_12_optax_optimizers_and_orbax_roundtrip(tmp_path: Pat
         restored_no_target.to_pure_dict(), model.state().to_pure_dict()
     )
     zero_chex.assert_trees_all_close(restored_with_target, model.state())
+
+
+def test_import_preserves_preexisting_vjp_registry() -> None:
+    """Verify importing ``zero_flax`` in a fresh interpreter neither clears nor mutates ``_VJP_REGISTRY``."""
+    assert "Where" in _VJP_REGISTRY
+    assert "where" in _VJP_REGISTRY
+    script = (
+        "from ml_switcheroo_compiler.transforms.autodiff_rules.vjp_registry import "
+        "_VJP_REGISTRY, register_vjp\n"
+        "def _sentinel(graph, node, cotangent):\n"
+        "    return (cotangent,)\n"
+        "register_vjp('__ZeroFlaxPreexistingVjpSentinel__', strict=False)(_sentinel)\n"
+        "early_before = dict(_VJP_REGISTRY)\n"
+        "import ml_switcheroo_compiler.transforms.autodiff\n"
+        "import zero_jax\n"
+        "import zero_optax\n"
+        "pre_flax = dict(_VJP_REGISTRY)\n"
+        "import zero_flax\n"
+        "import zero_flax.nnx.state\n"
+        "assert all(_VJP_REGISTRY.get(k) is fn for k, fn in early_before.items())\n"
+        "assert pre_flax == _VJP_REGISTRY\n"
+        "assert _VJP_REGISTRY['__ZeroFlaxPreexistingVjpSentinel__'] is _sentinel\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0

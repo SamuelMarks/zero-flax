@@ -14,7 +14,7 @@ from typing import ClassVar, Generic, Optional, TypeAlias, TypeVar, Union
 
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
-from ml_switcheroo_ir import PartitionSpec
+from ml_switcheroo_types import PartitionSpec
 from zero_chex.types import PyTree as ChexPyTree
 from zero_jax import numpy as jnp
 from zero_jax import tree_util as jax_tree_util

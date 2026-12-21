@@ -92,6 +92,9 @@ from zero_flax.nnx.attention import (
     RoPE as RoPE,
 )
 from zero_flax.nnx.attention import (
+    RotaryEmbedding as RotaryEmbedding,
+)
+from zero_flax.nnx.attention import (
     combine_masks as combine_masks,
 )
 from zero_flax.nnx.attention import (
@@ -171,6 +174,9 @@ from zero_flax.nnx.module import (
 )
 from zero_flax.nnx.module import (
     clone as clone,
+)
+from zero_flax.nnx.module import (
+    hydrate_nnx_module_from_archive as hydrate_nnx_module_from_archive,
 )
 from zero_flax.nnx.module import (
     iter_graph as iter_graph,
@@ -444,6 +450,7 @@ __all__ = [
     "RngStream",
     "Rngs",
     "RoPE",
+    "RotaryEmbedding",
     "Scan",
     "Sequential",
     "Shape",
@@ -467,6 +474,7 @@ __all__ = [
     "hard_silu",
     "hard_swish",
     "hard_tanh",
+    "hydrate_nnx_module_from_archive",
     "initializers",
     "iter_graph",
     "leaky_relu",

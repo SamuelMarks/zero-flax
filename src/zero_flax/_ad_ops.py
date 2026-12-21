@@ -12,6 +12,7 @@ import math
 from collections.abc import Sequence
 from typing import Optional, Union
 
+from ml_switcheroo_compiler.core.config import config as _compiler_config
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
 from zero_jax import lax as jlax
@@ -31,13 +32,21 @@ from zero_flax.types import (
 )
 
 
-def is_currently_tracing() -> bool:
-    """Return ``True`` when ``ml_switcheroo_compiler`` graph tracing is active.
+def is_currently_tracing(*tensors: JaxArray) -> bool:
+    """Return ``True`` when symbolic or Ahead-of-Time ``ml_switcheroo_compiler`` graph tracing is active.
+
+    Args:
+        *tensors: Optional ``JaxArray`` operands checked for symbolic ``ProxyTensor`` backing.
 
     Returns:
-        ``True`` if ``_tracer.is_tracing`` is active, otherwise ``False``.
+        ``True`` if ``_tracer.is_tracing`` is active, ``not _compiler_config.eager_mode``,
+        or any operand in ``tensors`` wraps a ``ProxyTensor``; otherwise ``False``.
     """
-    return bool(_tracer.is_tracing)
+    return bool(
+        _tracer.is_tracing
+        or not _compiler_config.eager_mode
+        or any(is_proxy_jax_array(arr) for arr in tensors)
+    )
 
 
 def is_ad_tracing() -> bool:
@@ -266,7 +275,7 @@ def embed_lookup(table: JaxArray, idx: JaxArray) -> JaxArray:
     Returns:
         Embedded ``JaxArray`` of shape ``(*idx.shape, features)``.
     """
-    if not is_currently_tracing():
+    if not is_currently_tracing(table, idx):
         res_eager: JaxArray = jnp.take(table, idx, axis=0)
         return res_eager
     if not is_ad_tracing():
@@ -277,7 +286,7 @@ def embed_lookup(table: JaxArray, idx: JaxArray) -> JaxArray:
 
 
 def rope_concat_last_axis(parts: Sequence[JaxArray], total_dim: int) -> JaxArray:
-    """Concatenate ``parts`` along ``axis=-1`` across eager/AoT and compiler AD modes.
+    """Concatenate ``parts`` along ``axis=-1`` across eager, AoT, and compiler AD modes.
 
     Args:
         parts: Sequence of ``JaxArray`` blocks sharing all leading dimensions.
@@ -286,7 +295,7 @@ def rope_concat_last_axis(parts: Sequence[JaxArray], total_dim: int) -> JaxArray
     Returns:
         Concatenated ``JaxArray`` with last dimension ``total_dim``.
     """
-    if not is_ad_tracing():
+    if not is_currently_tracing(*parts):
         res_cat: JaxArray = jnp.concatenate(list(parts), axis=-1)
         return res_cat
     dt_str = sanitize_dtype_str(str(parts[0].dtype).lower())
@@ -595,6 +604,26 @@ def _causal_float_matrix(q_len: int, kv_len: int, dt_str: str) -> JaxArray:
     return ensure_array(rows, dtype=dt_str)
 
 
+def _causal_additive_bias(q_len: int, kv_len: int, dt_str: str) -> JaxArray:
+    """Build a constant ``(q_len, kv_len)`` additive lower-triangular causal bias (``0.0`` / ``-1e9``).
+
+    Args:
+        q_len: Query sequence length.
+        kv_len: Key/value sequence length.
+        dt_str: Canonical floating-point dtype string.
+
+    Returns:
+        Additive causal bias ``JaxArray`` of shape ``(q_len, kv_len)``.
+    """
+    rows: list[list[float]] = []
+    for r_idx in range(q_len):
+        row: list[float] = []
+        for c_idx in range(kv_len):
+            row.append(0.0 if c_idx <= r_idx else -1e9)
+        rows.append(row)
+    return ensure_array(rows, dtype=dt_str)
+
+
 def _extract_2d_mask_slice(
     mask_arr: JaxArray,
     batch_idx: int,
@@ -708,10 +737,14 @@ def sdpa_attention_core(
     if is_causal:
         q_len_c = int(q_b.shape[-3])
         kv_len_c = int(k_b.shape[-3])
-        q_idx = jnp.reshape(jnp.arange(q_len_c), (q_len_c, 1))
-        k_idx = jnp.reshape(jnp.arange(kv_len_c), (1, kv_len_c))
-        causal_mask = k_idx <= q_idx
-        logits = jnp.where(causal_mask, logits, -1e9)
+        if is_proxy_jax_array(logits):
+            dt_causal = sanitize_dtype_str(str(q_b.dtype).lower())
+            logits = logits + _causal_additive_bias(q_len_c, kv_len_c, dt_causal)
+        else:
+            q_idx = jnp.reshape(jnp.arange(q_len_c), (q_len_c, 1))
+            k_idx = jnp.reshape(jnp.arange(kv_len_c), (1, kv_len_c))
+            causal_mask = k_idx <= q_idx
+            logits = jnp.where(causal_mask, logits, -1e9)
     if mask is not None:
         mask_arr_e = ensure_array(mask)
         logits = jnp.where(mask_arr_e, logits, -1e9)

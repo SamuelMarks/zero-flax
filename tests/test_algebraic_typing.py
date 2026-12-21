@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 
+import ml_switcheroo_types
 import pytest
 import zero_chex
 import zero_jax
@@ -23,17 +24,21 @@ from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.errors import InvariantViolationFault
 from ml_switcheroo_compiler.core.tensor import ensure_tensor
 from ml_switcheroo_compiler.ops import array as compiler_array
-from ml_switcheroo_ir import (
+from ml_switcheroo_ir import LogicalGraph, LogicalNode
+from ml_switcheroo_types import (
+    ConvKernelLayout,
+    DeviceType,
     Err,
     GraphCycleDiagnosticError,
     Invalid,
-    LogicalGraph,
     LogicalMesh,
-    LogicalNode,
     NodeId,
     NonEmpty,
     Ok,
+    Ordering,
     PartitionSpec,
+    SpatialLayout,
+    StateParadigm,
     Valid,
 )
 from zero_jax import numpy as jnp
@@ -43,27 +48,42 @@ from zero_flax import nnx
 from zero_flax._algebra import (
     FILTER_ALL_MONOID,
     FILTER_ANY_MONOID,
+    FLOAT_EQ,
+    FLOAT_HASH,
+    FLOAT_ORD,
     FROZEN_DICT_EQ,
     FROZEN_DICT_HASH,
     FROZEN_DICT_MONOID,
     FROZEN_DICT_PRETTY,
+    FROZEN_DICT_PYTREE_TYPECLASS,
     FROZEN_LOGICAL_GRAPH_EQ,
     FROZEN_LOGICAL_GRAPH_HASH,
+    SHAPE_TUPLE_EQ,
+    SHAPE_TUPLE_ORD,
+    SHARDING_LATTICE,
     STATE_EQ,
     STATE_MERGE_MONOID,
     STATE_PRETTY,
+    STATE_PYTREE_TYPECLASS,
+    TREE_DEF_EQ,
+    TREE_DEF_HASH,
+    TREE_DEF_PRETTY,
     VARIABLE_EQ,
     VARIABLE_PRETTY,
+    ZERO_FLAX_CONV_KERNEL_LAYOUT,
     ZERO_FLAX_DEVICE_CODEC,
     ZERO_FLAX_DIALECT_CONTRACT,
     ZERO_FLAX_DTYPE_CODEC,
     ZERO_FLAX_ERROR_EQ,
     ZERO_FLAX_ERROR_PRETTY,
     ZERO_FLAX_RNG_WITNESS,
+    ZERO_FLAX_SPATIAL_LAYOUT,
+    ZERO_FLAX_STATE_PARADIGM,
     ZERO_FLAX_TENSOR_ISO,
     ActivationResolutionDomainFault,
     BatchExtractionDomainFault,
     BatchZeroFlaxFault,
+    CanonicalAxisIndex,
     CompilerUpstreamDomainFault,
     DTypeResolutionDomainFault,
     EinsumEquationDomainFault,
@@ -71,10 +91,14 @@ from zero_flax._algebra import (
     FlaxDevice,
     HyperparameterDomainFault,
     IrUpstreamDomainFault,
+    MeshAxisName,
     PaddingModeDomainFault,
     RngStreamLookupDomainFault,
     ShapeDimensionDomainFault,
+    ShardingLatticeElem,
     StateKeyDomainFault,
+    Tier0Device,
+    Tier0DType,
     TransformTargetDomainFault,
     ZeroFlaxDomainError,
     compile_verified_flax_graph,
@@ -85,8 +109,16 @@ from zero_flax._algebra import (
     format_zero_flax_error,
     freeze_flax_graph,
     functionalize_nnx_module,
+    join_partition_specs_on_lattice,
+    parse_canonical_axis,
     parse_einsum_equation,
+    parse_non_negative_float,
+    parse_non_negative_int,
+    parse_positive_int,
     parse_rng_collection_name,
+    parse_seed_u32,
+    parse_unit_interval_float,
+    partition_spec_to_lattice_elem,
     prove_flax_graph_acyclic,
     raise_flax_boundary,
     raise_flax_domain_error,
@@ -95,11 +127,13 @@ from zero_flax._algebra import (
     state_leaves_all,
     state_leaves_any,
     state_to_frozen_tensor_archive,
+    state_to_tree_def,
     thaw_flax_graph,
     to_flax_exception,
     upgrade_flax_graph_schema,
     upgrade_flax_graph_sharding,
     validate_canonical_axis,
+    validate_concrete_shape,
     validate_group_divisibility,
     validate_positive_feature_dim,
     validate_positive_steps,
@@ -110,7 +144,14 @@ from zero_flax._algebra import (
 from zero_flax.core import FrozenDict
 from zero_flax.nnx.state import CheckpointStateDict, GrainIteratorProtocol
 from zero_flax.nnx.variables import BatchStat, Param, RngKey, VariableBase
-from zero_flax.types import ArrayLike, GrainBatchAdapter, GrainRecordProtocol, ensure_array
+from zero_flax.types import (
+    ArrayLike,
+    AxisName,
+    GrainBatchAdapter,
+    GrainRecordProtocol,
+    ensure_array,
+    sanitize_dtype_str,
+)
 
 
 class _AlgebraRecord:
@@ -394,12 +435,46 @@ def test_validated_newtype_identifiers_and_smart_constructors() -> None:
     assert isinstance(rng_name_ok, Ok) and str(rng_name_ok.value) == "dropout"
     assert isinstance(parse_rng_collection_name("   "), Err)
 
+    assert CanonicalAxisIndex is ml_switcheroo_types.CanonicalAxisIndex
+    assert MeshAxisName is ml_switcheroo_types.MeshAxisName
+    assert str(AxisName("batch")) == "batch"
+    assert str(MeshAxisName("data")) == "data"
+
+    p_pos = parse_positive_int(4)
+    assert isinstance(p_pos, Ok) and int(p_pos.value) == 4
+    assert isinstance(parse_positive_int(0), Err)
+    p_nonneg = parse_non_negative_int(0)
+    assert isinstance(p_nonneg, Ok) and int(p_nonneg.value) == 0
+    p_nnf = parse_non_negative_float(1.5)
+    assert isinstance(p_nnf, Ok) and float(p_nnf.value) == 1.5
+    p_unit = parse_unit_interval_float(0.5)
+    assert isinstance(p_unit, Ok) and float(p_unit.value) == 0.5
+    p_axis = parse_canonical_axis(-1, 4)
+    assert isinstance(p_axis, Ok) and int(p_axis.value) == 3
+    p_seed = parse_seed_u32(42)
+    assert isinstance(p_seed, Ok) and int(p_seed.value) == 42
+    assert isinstance(parse_seed_u32(-1), Err)
+    v_shape = validate_concrete_shape((2, 3, 4))
+    assert isinstance(v_shape, Valid) and tuple(int(d) for d in v_shape.value) == (2, 3, 4)
+
+    nan_val = float("nan")
+    assert FLOAT_EQ.eq(nan_val, nan_val)
+    assert FLOAT_ORD.compare(-0.0, 0.0) == Ordering.EQ
+    assert FLOAT_ORD.compare(1.0, nan_val) == Ordering.LT
+    assert isinstance(FLOAT_HASH.hash_value(nan_val), int)
+    assert SHAPE_TUPLE_EQ.eq((2, 4), (2, 4))
+    assert SHAPE_TUPLE_ORD.compare((2, 3), (2, 4)) == Ordering.LT
+
 
 def test_frontend_dialect_contract_laws_and_error_branches() -> None:
     """Verify ZERO_FLAX_DIALECT_CONTRACT passes all 5 law axes and handles invalid inputs."""
     law_val = verify_zero_flax_dialect_contract()
     assert isinstance(law_val, Valid)
     assert ZERO_FLAX_DIALECT_CONTRACT.dialect_name == "zero_flax"
+    assert ZERO_FLAX_SPATIAL_LAYOUT == SpatialLayout.NHWC
+    assert ZERO_FLAX_CONV_KERNEL_LAYOUT == ConvKernelLayout.HWIO
+    assert ZERO_FLAX_STATE_PARADIGM == StateParadigm.TREE_MODULE
+    assert sanitize_dtype_str(Tier0DType.float32) == "float32"
 
     assert isinstance(resolve_flax_compiler_dtype_result("float32"), Ok)
     assert isinstance(resolve_flax_compiler_dtype_result("not_a_dtype"), Err)
@@ -408,8 +483,11 @@ def test_frontend_dialect_contract_laws_and_error_branches() -> None:
     assert isinstance(ZERO_FLAX_TENSOR_ISO.from_target(str_ct), Err)
     assert isinstance(ZERO_FLAX_DTYPE_CODEC.decode(CompilerDType.string), Err)
 
-    assert ZERO_FLAX_DEVICE_CODEC.encode(FlaxDevice("gpu", 1)) == CompilerDevice("gpu", 1)
-    assert isinstance(ZERO_FLAX_DEVICE_CODEC.decode(CompilerDevice("cpu", -1)), Err)
+    encoded_gpu_dev = ZERO_FLAX_DEVICE_CODEC.encode(FlaxDevice("gpu", 1))
+    assert encoded_gpu_dev == CompilerDevice("gpu", 1)
+    assert isinstance(encoded_gpu_dev, Tier0Device)
+    neg_dev = CompilerDevice.model_construct(device_type=DeviceType.CPU, index=-1)
+    assert isinstance(ZERO_FLAX_DEVICE_CODEC.decode(neg_dev), Err)
     assert isinstance(ZERO_FLAX_DEVICE_CODEC.decode(CompilerDevice("quantum", 0)), Err)
 
     bad_rng = RngKey(ensure_array([1, 2, 3], dtype="int32"))
@@ -549,6 +627,48 @@ def test_monoids_equality_witnesses_and_archive_codecs() -> None:
     assert isinstance(decode_state_archive_bytes(b"corrupt_archive_bytes", rich_state), Err)
     mismatched_tmpl = nnx.State({"w": Param(ensure_array([1.0, 2.0, 3.0], dtype="float32"))})
     assert isinstance(decode_state_archive_bytes(wire_bytes, mismatched_tmpl), Err)
+
+    state_children, state_aux = STATE_PYTREE_TYPECLASS.flatten_fn(s12)
+    rebuilt_s12 = STATE_PYTREE_TYPECLASS.unflatten_fn(state_aux, state_children)
+    assert STATE_EQ.eq(rebuilt_s12, s12)
+    empty_children, empty_aux = STATE_PYTREE_TYPECLASS.flatten_fn(s_empty)
+    assert STATE_EQ.eq(STATE_PYTREE_TYPECLASS.unflatten_fn(empty_aux, empty_children), s_empty)
+    assert STATE_EQ.eq(STATE_PYTREE_TYPECLASS.unflatten_fn(None, ()), s_empty)
+
+    fd_children, fd_aux = FROZEN_DICT_PYTREE_TYPECLASS.flatten_fn(fd12)
+    rebuilt_fd12 = FROZEN_DICT_PYTREE_TYPECLASS.unflatten_fn(fd_aux, fd_children)
+    assert FROZEN_DICT_EQ.eq(rebuilt_fd12, fd12)
+    empty_fd_children, empty_fd_aux = FROZEN_DICT_PYTREE_TYPECLASS.flatten_fn(fd_empty)
+    assert FROZEN_DICT_EQ.eq(
+        FROZEN_DICT_PYTREE_TYPECLASS.unflatten_fn(empty_fd_aux, empty_fd_children),
+        fd_empty,
+    )
+    assert FROZEN_DICT_EQ.eq(FROZEN_DICT_PYTREE_TYPECLASS.unflatten_fn(None, ()), fd_empty)
+
+    tdef_1 = state_to_tree_def(s12)
+    tdef_2 = state_to_tree_def(rebuilt_s12)
+    tdef_empty = state_to_tree_def(s_empty)
+    assert TREE_DEF_EQ.eq(tdef_1, tdef_2)
+    assert not TREE_DEF_EQ.eq(tdef_1, tdef_empty)
+    assert TREE_DEF_HASH.hash_value(tdef_1) == TREE_DEF_HASH.hash_value(tdef_2)
+    assert "TreeDef(State" in TREE_DEF_PRETTY.render(tdef_1)
+
+    assert partition_spec_to_lattice_elem(None) == ShardingLatticeElem.bottom()
+    assert partition_spec_to_lattice_elem(PartitionSpec(())) == ShardingLatticeElem.bottom()
+    assert partition_spec_to_lattice_elem(PartitionSpec((0,))) == ShardingLatticeElem.from_axes(
+        ("0",)
+    )
+    assert partition_spec_to_lattice_elem(PartitionSpec((("x", "y"),))) == ShardingLatticeElem.top()
+    joined_same = join_partition_specs_on_lattice(
+        PartitionSpec(("data", None)),
+        PartitionSpec((None, "model")),
+    )
+    assert joined_same == ShardingLatticeElem.from_axes(("data", "model"))
+    joined_conflict = join_partition_specs_on_lattice(
+        PartitionSpec(("data",)),
+        PartitionSpec(("model",)),
+    )
+    assert joined_conflict == SHARDING_LATTICE.top()
 
 
 def test_proven_graph_pipeline_and_frozen_graph() -> None:

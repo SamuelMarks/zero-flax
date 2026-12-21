@@ -17,7 +17,7 @@ from ml_switcheroo_compiler.core.errors import (
     CompilerDomainError,
     format_compiler_domain_error,
 )
-from ml_switcheroo_ir import (
+from ml_switcheroo_types import (
     Eq,
     Err,
     Invalid,

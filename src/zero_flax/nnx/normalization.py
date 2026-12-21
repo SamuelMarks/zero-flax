@@ -637,6 +637,7 @@ class RMSNorm(Module):
         use_scale: Whether a learnable scale parameter is applied.
         reduction_axes: Axes over which the mean square is computed.
         feature_axes: Axes corresponding to the scale parameter.
+        zero_centered: Whether to multiply by ``(1.0 + scale)`` instead of ``scale``.
         scale: Optional learnable scale ``Param``.
     """
 
@@ -652,6 +653,7 @@ class RMSNorm(Module):
     axis_index_groups: AxisIndexGroups
     use_fast_variance: bool
     promote_dtype: PromoteDtypeFn
+    zero_centered: bool
     scale: Optional[Param[JaxArray]]
 
     def __init__(
@@ -671,6 +673,7 @@ class RMSNorm(Module):
         promote_dtype: PromoteDtypeFn = default_promote_dtype,
         rngs: Optional[Union[Rngs, RngStream]] = None,
         scale_metadata: MetadataMapping = EMPTY_METADATA,
+        zero_centered: bool = False,
     ) -> None:
         r"""Initialize an RMSNorm module.
 
@@ -689,6 +692,7 @@ class RMSNorm(Module):
             promote_dtype: Dtype promotion callable.
             rngs: Random number generator stream(s).
             scale_metadata: Metadata mapping attached to ``scale``.
+            zero_centered: Whether to scale by ``(1.0 + scale)`` (Gemma-style) rather than ``scale``.
         """
         super().__init__()
         if isinstance(num_features, int):
@@ -707,6 +711,7 @@ class RMSNorm(Module):
         self.axis_index_groups = axis_index_groups
         self.use_fast_variance = bool(use_fast_variance)
         self.promote_dtype = promote_dtype
+        self.zero_centered = bool(zero_centered)
 
         if self.use_scale:
             s_fn = resolve_initializer(scale_init, ones_init)
@@ -761,6 +766,7 @@ class RMSNorm(Module):
         rms_denom = ad_broadcast(ensure_array(jnp.sqrt(mean_sq + self.epsilon)), arr.shape)
         normed: JaxArray = arr / rms_denom
         if s_raw is not None:
+            eff_scale: JaxArray = ensure_array(1.0 + s_raw) if self.zero_centered else s_raw
             feat_axes = _normalize_axes(self.feature_axes, arr.ndim)
             for ax, exp_dim in zip(feat_axes, self.feature_shape, strict=False):
                 _assert_feature_dim(arr, ax, exp_dim)
@@ -771,9 +777,9 @@ class RMSNorm(Module):
             non_feat_rms = tuple(non_feat_rms_list)
             trailing_rms = tuple(range(arr.ndim - len(feat_axes), arr.ndim))
             s_b = (
-                s_raw
+                eff_scale
                 if (feat_axes == trailing_rms or not non_feat_rms)
-                else _expand_axes(s_raw + 0.0, non_feat_rms)
+                else _expand_axes(eff_scale + 0.0, non_feat_rms)
             )
             normed = normed * ad_broadcast(s_b, arr.shape)
         return normed

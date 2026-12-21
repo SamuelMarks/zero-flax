@@ -7,7 +7,7 @@ from pathlib import Path
 from types import ModuleType as object_free_module
 
 from ml_ecosystem_snapshots.proofs import EnvelopeAndHydratedPhase, ProvenSnapshot
-from ml_switcheroo_ir import Err, Ok, Result
+from ml_switcheroo_types import Err, Ok, Result
 
 import zero_flax
 from scripts import (
@@ -296,7 +296,7 @@ def inspect_module_classes(mod_obj: object_free_module) -> dict[str, type[Module
 
 
 def test_check_compliance_script(tmp_path: Path) -> None:
-    """Verify check_compliance against SEMANTIC_PLAN.md, ml-ecosystem-snapshots v0.0.9, and synthetic plans.
+    """Verify check_compliance against SEMANTIC_PLAN.md, ml-ecosystem-snapshots v0.0.11, and synthetic plans.
 
     Args:
         tmp_path: Temporary pytest directory fixture.
@@ -607,13 +607,24 @@ def test_version_packaging_and_ci_contracts() -> None:
 
     runtime_req_text = Path("requirements.txt").read_text(encoding="utf-8")
     expected_zero_wheels: tuple[str, ...] = (
+        "ml-switcheroo-types @ https://github.com/SamuelMarks/ml-switcheroo-types/releases/download/v0.0.2/ml_switcheroo_types-0.0.2-py3-none-any.whl",
+        "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.12/ml_switcheroo_ir-0.0.12-py3-none-any.whl",
+        "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.7/ml_switcheroo_compiler-0.0.7-py3-none-any.whl",
         "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl",
         "zero-chex @ https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl",
         "zero-optax @ https://github.com/SamuelMarks/zero-optax/releases/download/v0.2.9/zero_optax-0.2.9-py3-none-any.whl",
-        "zero-orbax @ https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.12/zero_orbax-0.12.12-py3-none-any.whl",
+        "zero-orbax @ https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.13/zero_orbax-0.12.13-py3-none-any.whl",
     )
     for expected_wheel in expected_zero_wheels:
         assert expected_wheel in runtime_req_text
+
+    expected_snapshot_wheel = (
+        "ml-ecosystem-snapshots @ "
+        "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.11/"
+        "ml_ecosystem_snapshots-0.0.11-py3-none-any.whl"
+    )
+    assert expected_snapshot_wheel in Path("requirements-test.txt").read_text(encoding="utf-8")
+    assert expected_snapshot_wheel in Path("requirements-dev.txt").read_text(encoding="utf-8")
 
     unused_zero_packages: frozenset[str] = frozenset(
         {

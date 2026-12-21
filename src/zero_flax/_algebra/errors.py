@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ml_switcheroo_types import format_ir_domain_error
+
 from zero_flax._errors import (
     ZERO_FLAX_ERROR_EQ,
     ZERO_FLAX_ERROR_PRETTY,
@@ -47,6 +49,7 @@ __all__ = [
     "ZERO_FLAX_ERROR_PRETTY",
     "ZeroFlaxDomainError",
     "fold_zero_flax_error",
+    "format_ir_domain_error",
     "format_zero_flax_error",
     "raise_flax_boundary",
     "raise_flax_domain_error",

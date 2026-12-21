@@ -57,6 +57,9 @@ from zero_flax.core import (
     freeze as freeze,
 )
 from zero_flax.core import (
+    hydrate_linen_variables_from_archive as hydrate_linen_variables_from_archive,
+)
+from zero_flax.core import (
     unfreeze as unfreeze,
 )
 from zero_flax.linen.attention import (
@@ -67,6 +70,9 @@ from zero_flax.linen.attention import (
 )
 from zero_flax.linen.attention import (
     RoPE as RoPE,
+)
+from zero_flax.linen.attention import (
+    RotaryEmbedding as RotaryEmbedding,
 )
 from zero_flax.linen.attention import (
     combine_masks as combine_masks,
@@ -133,12 +139,14 @@ __all__ = [
     "MultiHeadDotProductAttention",
     "RMSNorm",
     "RoPE",
+    "RotaryEmbedding",
     "combine_masks",
     "compact",
     "dot_product_attention",
     "elu",
     "freeze",
     "gelu",
+    "hydrate_linen_variables_from_archive",
     "initializers",
     "leaky_relu",
     "log_softmax",

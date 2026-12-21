@@ -2,8 +2,8 @@
 
 This script enforces:
 1. Runtime source files in `src/zero_flax/` import strictly Python standard library
-   modules plus packages explicitly declared in `requirements.txt` (`ml_switcheroo_ir`,
-   `ml_switcheroo_compiler`, `zero_jax`, `zero_chex`, `zero_optax`,
+   modules plus packages explicitly declared in `requirements.txt` (`ml_switcheroo_types`,
+   `ml_switcheroo_ir`, `ml_switcheroo_compiler`, `zero_jax`, `zero_chex`, `zero_optax`,
    `zero_orbax`, and `zero_flax`).
 2. Test-only dependencies (`ml_ecosystem_snapshots`, `pydantic`, `cdd`, `pytest`,
    `numpy`) are permitted in `scripts/` and `tests/` and forbidden in `src/zero_flax/`.
@@ -26,6 +26,7 @@ from pathlib import Path
 
 ALLOWED_RUNTIME_3RD_PARTY: frozenset[str] = frozenset(
     {
+        "ml_switcheroo_types",
         "ml_switcheroo_ir",
         "ml_switcheroo_compiler",
         "zero_jax",
@@ -50,6 +51,7 @@ ALLOWED_TEST_AND_SCRIPT_3RD_PARTY: frozenset[str] = ALLOWED_RUNTIME_3RD_PARTY | 
 FORBIDDEN_EVERYWHERE: frozenset[str] = frozenset({"ml_switcheroo", "zero_grain"})
 
 DIST_TO_IMPORT_NAME: dict[str, str] = {
+    "ml-switcheroo-types": "ml_switcheroo_types",
     "ml-switcheroo-ir": "ml_switcheroo_ir",
     "ml-switcheroo-compiler": "ml_switcheroo_compiler",
     "ml-ecosystem-snapshots": "ml_ecosystem_snapshots",

@@ -9,17 +9,25 @@ This module implements `Module`, `GraphDef`, `split`, `merge`, `update`, `state`
 from __future__ import annotations
 
 import copy
-from collections.abc import Iterator, Sequence
+import math
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Generic, Optional, Tuple, TypeVar, Union, overload
 
+from ml_switcheroo_compiler.core.config import EagerExecutionScope
+from ml_switcheroo_compiler.serialization import FrozenTensorArchive
+from zero_jax import numpy as jnp
 from zero_jax import tree_util as jax_tree_util
 
-from zero_flax._errors import StateKeyDomainFault, raise_flax_domain_error
+from zero_flax._errors import (
+    ShapeDimensionDomainFault,
+    StateKeyDomainFault,
+    raise_flax_domain_error,
+)
 from zero_flax.nnx.filterlib import FilterLiteral
 from zero_flax.nnx.state import State, StateEntry, _state_to_chex_pytree
 from zero_flax.nnx.state import merge as state_merge
-from zero_flax.nnx.variables import AnyVariable, Variable
-from zero_flax.types import MetadataValue
+from zero_flax.nnx.variables import AnyVariable, Variable, VariableBase
+from zero_flax.types import JaxArray, MetadataValue, ensure_array, sanitize_dtype_str
 
 M = TypeVar("M", bound="Module")
 ChildT = TypeVar("ChildT", bound="Module")
@@ -60,6 +68,60 @@ def _filter_state_to_keys(reference: State, subset: State) -> State:
             else:
                 filtered[key] = ref_val
     return filtered
+
+
+def _resolve_param_variable(
+    module: Module,
+    path: str,
+) -> Tuple[Module, str, AnyVariable]:
+    """Resolve a dotted or slash-separated variable ``path`` on ``module`` without reflection.
+
+    Args:
+        module: Root ``Module`` instance.
+        path: Dotted (e.g., ``"fc1.kernel"``) or slash-separated (e.g., ``"fc1/kernel"``) variable path.
+
+    Returns:
+        3-tuple ``(owning_module, leaf_key, variable_instance)``.
+
+    Raises:
+        KeyError: If ``path`` is empty or any child/variable segment is absent.
+    """
+    parts = [seg.strip() for chunk in path.split("/") for seg in chunk.split(".") if seg.strip()]
+    if not parts:
+        lbl_empty = _module_type_label(module)
+        raise_flax_domain_error(
+            StateKeyDomainFault(
+                key=path,
+                container_name=lbl_empty,
+                reason="empty_path",
+                detail=f"Empty parameter path {path!r} on {lbl_empty}.",
+            )
+        )
+    cur = module
+    for child_key in parts[:-1]:
+        cur._ensure_registries()
+        if child_key not in cur._children:
+            raise_flax_domain_error(
+                StateKeyDomainFault(
+                    key=path,
+                    container_name=_module_type_label(cur),
+                    reason="unknown_child",
+                    detail=f"Unknown child module {child_key!r} while resolving path {path!r}.",
+                )
+            )
+        cur = cur._children[child_key]
+    cur._ensure_registries()
+    leaf_key = parts[-1]
+    if leaf_key not in cur._variables:
+        raise_flax_domain_error(
+            StateKeyDomainFault(
+                key=path,
+                container_name=_module_type_label(cur),
+                reason="unknown_variable",
+                detail=f"Unknown variable {leaf_key!r} while resolving path {path!r}.",
+            )
+        )
+    return cur, leaf_key, cur._variables[leaf_key]
 
 
 class Module:
@@ -177,6 +239,62 @@ class Module:
         for name, child in self._children.items():
             result[name] = child.state()
         return result
+
+    def get_param_array(self, path: str) -> JaxArray:
+        """Retrieve the ``JaxArray`` stored at dotted or slash-separated variable ``path``.
+
+        Args:
+            path: Dotted (e.g., ``"norm1.scale"``) or slash-separated variable path.
+
+        Returns:
+            ``JaxArray`` value of the resolved ``Variable``.
+
+        Raises:
+            KeyError: If ``path`` does not resolve to an array-backed ``Variable``.
+        """
+        owner, _leaf_key, var_obj = _resolve_param_variable(self, path)
+        raw_val = var_obj.value
+        if raw_val is None or isinstance(raw_val, (str, VariableBase)):
+            raise_flax_domain_error(
+                StateKeyDomainFault(
+                    key=path,
+                    container_name=_module_type_label(owner),
+                    reason="uninitialized_variable",
+                    detail=f"Variable at path {path!r} does not contain an initialized array value.",
+                )
+            )
+        return ensure_array(raw_val)
+
+    def set_param_array(self, path: str, value: JaxArray) -> None:
+        """Assign ``value`` into the ``Variable`` at dotted or slash-separated ``path``.
+
+        Args:
+            path: Dotted (e.g., ``"fc1.kernel"``) or slash-separated variable path.
+            value: Replacement ``JaxArray`` matching the existing variable shape when initialized.
+
+        Raises:
+            KeyError: If ``path`` does not resolve to a registered ``Variable``.
+            ValueError: If the existing variable holds an array whose shape differs from ``value.shape``.
+        """
+        owner, _leaf_key, var_obj = _resolve_param_variable(self, path)
+        arr_val = ensure_array(value)
+        raw_val = var_obj.value
+        if raw_val is not None and not isinstance(raw_val, (str, VariableBase)):
+            existing = ensure_array(raw_val)
+            if existing.shape != arr_val.shape:
+                raise_flax_domain_error(
+                    ShapeDimensionDomainFault(
+                        operation="Module.set_param_array",
+                        expected=f"shape {existing.shape}",
+                        actual_shape=arr_val.shape,
+                        detail=(
+                            f"Shape mismatch for parameter {path!r}: expected {existing.shape}, "
+                            f"got {arr_val.shape}."
+                        ),
+                    )
+                )
+        var_obj.value = arr_val
+        owner._on_state_updated()
 
     def update(
         self,
@@ -629,6 +747,61 @@ def iter_graph(
                 yield prefix + (key,), val
 
 
+def hydrate_nnx_module_from_archive(
+    module: Module,
+    archive: FrozenTensorArchive,
+    mapping: Mapping[str, str],
+) -> None:
+    """Hydrate ``module`` variables in-place from a canonical ``FrozenTensorArchive``.
+
+    Args:
+        module: Initialized ``nnx.Module`` whose variables provide target shapes and dtypes.
+        archive: Immutable ``FrozenTensorArchive`` storing named flat float tuples.
+        mapping: Mapping ``{module_param_path: archive_key}`` associating dotted or
+            slash-separated module paths with archive entry names.
+
+    Raises:
+        KeyError: If any ``module_param_path`` or ``archive_key`` is absent.
+        ValueError: If an archive entry's element count does not match the target parameter shape.
+    """
+    raw_entries = archive.to_dict()
+    with EagerExecutionScope(True):
+        for param_path, archive_key in mapping.items():
+            existing = module.get_param_array(param_path)
+            if archive_key not in raw_entries:
+                raise_flax_domain_error(
+                    StateKeyDomainFault(
+                        key=archive_key,
+                        container_name=_module_type_label(module),
+                        reason="missing_archive_key",
+                        detail=(
+                            f"Archive key {archive_key!r} (mapped to {param_path!r}) not found "
+                            f"in FrozenTensorArchive."
+                        ),
+                    )
+                )
+            flat_vals = raw_entries[archive_key]
+            expected_elems = int(math.prod(existing.shape))
+            if len(flat_vals) != expected_elems:
+                raise_flax_domain_error(
+                    ShapeDimensionDomainFault(
+                        operation="hydrate_nnx_module_from_archive",
+                        expected=f"{expected_elems} elements for shape {existing.shape}",
+                        actual_shape=(len(flat_vals),),
+                        detail=(
+                            f"Archive entry {archive_key!r} has {len(flat_vals)} elements, "
+                            f"expected {expected_elems} for {param_path!r} shape {existing.shape}."
+                        ),
+                    )
+                )
+            dt_str = sanitize_dtype_str(str(existing.dtype).lower())
+            hydrated = ensure_array(
+                jnp.reshape(ensure_array(list(flat_vals), dtype=dt_str), existing.shape),
+                dtype=dt_str,
+            )
+            module.set_param_array(param_path, hydrated)
+
+
 __all__ = [
     "ChildT",
     "GraphDef",
@@ -636,6 +809,7 @@ __all__ = [
     "Module",
     "VarT",
     "clone",
+    "hydrate_nnx_module_from_archive",
     "iter_graph",
     "merge",
     "split",

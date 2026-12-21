@@ -15,7 +15,24 @@ from typing import Optional, Protocol, Tuple, TypeAlias, TypeGuard, Union, runti
 
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.tensor import Tensor
-from ml_switcheroo_ir.types import DType as IrDType
+from ml_switcheroo_types import (
+    SHARDING_LATTICE,
+    TREE_DEF_EQ,
+    TREE_DEF_HASH,
+    TREE_DEF_PRETTY,
+    ConvKernelLayout,
+    DeviceType,
+    LogicalMesh,
+    MeshAxisName,
+    PartitionSpec,
+    PyTreeNodeTypeclass,
+    ShardingLatticeElem,
+    SpatialLayout,
+    StateParadigm,
+    TreeDef,
+)
+from ml_switcheroo_types import Device as Tier0Device
+from ml_switcheroo_types import DType as Tier0DType
 from zero_jax import lax
 from zero_jax import nn as jnn
 from zero_jax import numpy as jnp
@@ -119,10 +136,12 @@ class Dtype:
         return self.name
 
 
+IrDType: TypeAlias = Tier0DType
+
 DType: TypeAlias = Union[
     Dtype,
     str,
-    IrDType,
+    Tier0DType,
     CompilerDType,
     type[int],
     type[float],
@@ -760,7 +779,7 @@ def sanitize_dtype_str(dtype: Optional[DType], default: str = "float32") -> str:
                 detail=f"Unsupported Dtype name: {dtype.name!r}",
             )
         )
-    if isinstance(dtype, (IrDType, CompilerDType)):
+    if isinstance(dtype, (Tier0DType, CompilerDType)):
         return str(dtype.value).lower()
     if dtype is bool:
         return "bool"
@@ -1344,7 +1363,9 @@ __all__ = [
     "BatchInput",
     "ConvGeneralDilatedProtocol",
     "ConvGeneralDilatedT",
+    "ConvKernelLayout",
     "DType",
+    "DeviceType",
     "DimensionNumbers",
     "DotGeneralLike",
     "DotGeneralProtocol",
@@ -1358,21 +1379,36 @@ __all__ = [
     "Initializer",
     "InitializerLike",
     "InitializerProtocol",
+    "IrDType",
     "JaxArray",
+    "LogicalMesh",
     "MaxFun",
+    "MeshAxisName",
     "MetadataMapping",
     "MetadataValue",
     "NestedScalarSequence",
     "PRNGKeyLike",
     "PaddingLike",
     "PaddingSpec",
+    "PartitionSpec",
     "PrecisionLike",
     "PrecisionSpec",
     "PromoteDtypeFn",
     "PromoteDtypeProtocol",
+    "PyTreeNodeTypeclass",
+    "SHARDING_LATTICE",
     "Scalar",
     "Shape",
+    "ShardingLatticeElem",
     "Size",
+    "SpatialLayout",
+    "StateParadigm",
+    "TREE_DEF_EQ",
+    "TREE_DEF_HASH",
+    "TREE_DEF_PRETTY",
+    "Tier0DType",
+    "Tier0Device",
+    "TreeDef",
     "TwoArgInitializerProtocol",
     "VALID_DTYPE_STRINGS",
     "compute_dot_general",

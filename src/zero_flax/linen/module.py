@@ -575,10 +575,12 @@ class Module:
     Attributes:
         name: Optional explicit scope name for this module instance.
         parent: Optional explicit parent ``Module`` reference.
+        use_running_average: Optional evaluation-mode flag honored during BatchNorm functionalization.
     """
 
     name: Optional[str]
     parent: Optional[Module]
+    use_running_average: Optional[bool] = None
     _bound_parent_scope_id: int
     _assigned_name: Optional[str]
     _setup_scope_id: int

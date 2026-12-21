@@ -391,6 +391,7 @@ class RMSNorm(Module):
         use_scale: Whether to apply a learnable scale vector.
         reduction_axes: Axes over which root-mean-square is computed.
         feature_axes: Axes corresponding to ``scale``.
+        zero_centered: Whether to multiply by ``(1.0 + scale)`` instead of ``scale``.
     """
 
     epsilon: float
@@ -404,6 +405,7 @@ class RMSNorm(Module):
     axis_index_groups: AxisIndexGroups
     use_fast_variance: bool
     promote_dtype: PromoteDtypeFn
+    zero_centered: bool
 
     def __init__(
         self,
@@ -418,6 +420,7 @@ class RMSNorm(Module):
         axis_index_groups: AxisIndexGroups = None,
         use_fast_variance: bool = True,
         promote_dtype: PromoteDtypeFn = default_promote_dtype,
+        zero_centered: bool = False,
         name: Optional[str] = None,
     ) -> None:
         """Initialize a stateless Linen ``RMSNorm`` layer.
@@ -434,6 +437,7 @@ class RMSNorm(Module):
             axis_index_groups: Optional device axis index groups.
             use_fast_variance: Whether to use fast variance computation. Defaults to ``True``.
             promote_dtype: Dtype promotion callable.
+            zero_centered: Whether to scale by ``(1.0 + scale)`` (Gemma-style) rather than ``scale``.
             name: Optional explicit module scope name.
         """
         super().__init__(name=name)
@@ -448,6 +452,7 @@ class RMSNorm(Module):
         self.axis_index_groups = axis_index_groups
         self.use_fast_variance = bool(use_fast_variance)
         self.promote_dtype = promote_dtype
+        self.zero_centered = bool(zero_centered)
 
     @compact
     def __call__(self, x: ArrayLike, *, mask: Optional[ArrayLike] = None) -> JaxArray:
@@ -491,6 +496,7 @@ class RMSNorm(Module):
         rms_denom = ad_broadcast(ensure_array(jnp.sqrt(mean_sq + self.epsilon)), arr.shape)
         normed: JaxArray = arr / rms_denom
         if s_raw is not None:
+            eff_scale: JaxArray = ensure_array(1.0 + s_raw) if self.zero_centered else s_raw
             non_feat_list: list[int] = []
             for idx_ax in range(arr.ndim):
                 if idx_ax not in feat_axes:
@@ -498,9 +504,9 @@ class RMSNorm(Module):
             non_feat_axes = tuple(non_feat_list)
             trailing_rms = tuple(range(arr.ndim - len(feat_axes), arr.ndim))
             s_b = (
-                s_raw
+                eff_scale
                 if (feat_axes == trailing_rms or not non_feat_axes)
-                else _expand_axes(s_raw + 0.0, non_feat_axes)
+                else _expand_axes(eff_scale + 0.0, non_feat_axes)
             )
             normed = normed * ad_broadcast(s_b, arr.shape)
         return normed

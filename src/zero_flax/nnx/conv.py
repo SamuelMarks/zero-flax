@@ -594,7 +594,7 @@ class Conv(Module):
             eff_input_dilation = self.input_dilation
             eff_pads = spatial_pads
 
-        if is_currently_tracing():
+        if is_currently_tracing(x_batched, k):
             acc = conv_spatial_ad(
                 x_batched,
                 k,
@@ -869,7 +869,7 @@ class ConvTranspose(Module):
             eff_strides = self.strides
             eff_pads = spatial_pads
 
-        if is_currently_tracing():
+        if is_currently_tracing(x_batched, k_eff):
             acc = conv_spatial_ad(
                 x_batched,
                 k_eff,

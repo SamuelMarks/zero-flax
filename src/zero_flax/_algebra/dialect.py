@@ -1,13 +1,14 @@
-"""ml-switcheroo-compiler v0.0.5 FrontendDialectContract, CheckedIso, and Codec witnesses for zero-flax.
+"""ml-switcheroo-compiler v0.0.7 FrontendDialectContract, CheckedIso, and Codec witnesses for zero-flax.
 
-This module witnesses `zero-flax` as an `NHWC` + `StateParadigm.TREE_MODULE` frontend
-dialect over `ml-switcheroo-compiler` v0.0.5 and `ml-switcheroo-ir` v0.0.10, bridging:
+This module witnesses `zero-flax` as a `SpatialLayout.NHWC` + `ConvKernelLayout.HWIO` +
+`StateParadigm.TREE_MODULE` frontend dialect over `ml-switcheroo-compiler` v0.0.7,
+`ml-switcheroo-ir` v0.0.12, and Tier-0 `ml-switcheroo-types` v0.0.2, bridging:
 - Zero-copy `JaxArray <-> CompilerTensor` (`ZERO_FLAX_TENSOR_ISO` delegating to `ZERO_JAX_TENSOR_ISO`)
 - `Dtype <-> CompilerDType` (`ZERO_FLAX_DTYPE_CODEC`)
 - `FlaxDevice <-> CompilerDevice` (`ZERO_FLAX_DEVICE_CODEC`)
 - `RngKey` deterministic splitting and canonical seed round-trips (`ZERO_FLAX_RNG_WITNESS`)
-- Module-polymorphic zero-copy functionalization across arbitrary `nnx.Module` hierarchies
-  and stateless `linen.Module` bound pairs (`functionalize_nnx_module`)
+- Module-polymorphic zero-copy functionalization across arbitrary `nnx.Module` hierarchies,
+  `LinenBoundModule` instances, and `(linen.Module, variables)` pairs (`functionalize_nnx_module`)
 """
 
 from __future__ import annotations
@@ -23,8 +24,6 @@ from ml_switcheroo_compiler.contracts import (
     FrontendDialectContract,
     FunctionalizedModule,
     RNGDisciplineWitness,
-    SpatialLayout,
-    StateParadigm,
     TensorTree,
     verify_frontend_dialect_laws,
 )
@@ -37,21 +36,30 @@ from ml_switcheroo_compiler.core.tensor import ensure_tensor
 from ml_switcheroo_compiler.ops import array as _compiler_array
 from ml_switcheroo_compiler.ops.random_stateless import stateless_split as _stateless_split
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
-from ml_switcheroo_ir import (
+from ml_switcheroo_types import (
     Codec,
     CodecError,
+    ConvKernelLayout,
+    DeviceType,
     Eq,
     Err,
     NonEmpty,
     Ok,
     Result,
+    SpatialLayout,
+    StateParadigm,
     Validation,
+    dialect_default_conv_kernel_layout,
+    dialect_default_spatial_layout,
 )
+from ml_switcheroo_types import Device as Tier0Device
+from ml_switcheroo_types import DType as Tier0DType
 from zero_jax import numpy as jnp
 from zero_jax._algebra.dialect import ZERO_JAX_TENSOR_ISO
 
-from zero_flax.core import FrozenDict, FrozenEntry
+from zero_flax.core import FrozenDict, FrozenEntry, freeze
 from zero_flax.linen.module import LinenBoundModule
+from zero_flax.linen.module import Module as LinenModule
 from zero_flax.nnx.linear import Linear
 from zero_flax.nnx.module import Module
 from zero_flax.nnx.module import merge as nnx_merge
@@ -61,7 +69,11 @@ from zero_flax.nnx.state import State
 from zero_flax.nnx.variables import Param, RngKey, Variable, VariableBase
 from zero_flax.types import ArrayLike, Dtype, JaxArray, ensure_array
 
-FlaxDialectModule: TypeAlias = Union[Module, LinenBoundModule]
+LinenModuleVariablesPair: TypeAlias = Tuple[
+    LinenModule,
+    Union[FrozenDict, Mapping[str, FrozenEntry]],
+]
+FlaxDialectModule: TypeAlias = Union[Module, LinenBoundModule, LinenModuleVariablesPair]
 ForwardRawOutput: TypeAlias = Union[
     ArrayLike,
     Tuple[Union[ArrayLike, Tuple[ArrayLike, ...]], ...],
@@ -262,7 +274,6 @@ def _decode_flax_device(wire_dev: CompilerDevice) -> Result[CodecError, FlaxDevi
     Returns:
         ``Ok(FlaxDevice)`` or ``Err(CodecError)``.
     """
-    plat = wire_dev.type.strip().lower()
     if wire_dev.index < 0:
         return Err(
             CodecError(
@@ -272,6 +283,7 @@ def _decode_flax_device(wire_dev: CompilerDevice) -> Result[CodecError, FlaxDevi
                 message=f"Negative device ordinal {wire_dev.index}",
             )
         )
+    plat = wire_dev.type.strip().lower()
     if plat not in SUPPORTED_FLAX_PLATFORMS:
         return Err(
             CodecError(
@@ -683,16 +695,26 @@ def _functionalize_linen_bound_module(
         if isinstance(rebuilt_res, Err):
             return rebuilt_res
         rebuilt_bound = rebuilt_res.value
-        if buffer_col_names:
+        mutable_cols = [
+            col_name
+            for col_name in buffer_col_names
+            if not (col_name == "batch_stats" and rebuilt_bound.module.use_running_average is True)
+        ]
+        if mutable_cols:
             y_raw, updated_fd = rebuilt_bound.module._run_apply_mutable(
                 rebuilt_bound.variables,
                 in_res.value,
                 {},
                 rngs=rebuilt_bound.rngs,
                 method=None,
-                mutable=buffer_col_names,
+                mutable=mutable_cols,
             )
-            next_buffers: TensorTree = _frozen_mapping_to_tensor_tree(updated_fd)
+            next_buf_cols: dict[str, FrozenEntry] = {
+                col_name: rebuilt_bound.variables[col_name] for col_name in buffer_col_names
+            }
+            for mut_col, mut_val in updated_fd.items():
+                next_buf_cols[mut_col] = mut_val
+            next_buffers: TensorTree = _frozen_mapping_to_tensor_tree(FrozenDict(next_buf_cols))
         else:
             y_raw = rebuilt_bound.module._run_apply_immutable(
                 rebuilt_bound.variables,
@@ -701,7 +723,10 @@ def _functionalize_linen_bound_module(
                 rngs=rebuilt_bound.rngs,
                 method=None,
             )
-            next_buffers = {}
+            unchanged_cols: dict[str, FrozenEntry] = {
+                col_name: rebuilt_bound.variables[col_name] for col_name in buffer_col_names
+            }
+            next_buffers = _frozen_mapping_to_tensor_tree(FrozenDict(unchanged_cols))
 
         return Ok((_lift_output_to_tensor_tree(y_raw), next_buffers))
 
@@ -718,20 +743,25 @@ def _functionalize_linen_bound_module(
 def functionalize_nnx_module(
     module: FlaxDialectModule,
 ) -> Result[CompilerDomainError, FunctionalizedModule[FlaxDialectModule]]:
-    """Decompose an arbitrary ``nnx.Module`` hierarchy or ``LinenBoundModule`` into a ``FunctionalizedModule``.
+    """Decompose an ``nnx.Module``, ``LinenBoundModule``, or ``(linen.Module, variables)`` pair into a ``FunctionalizedModule``.
 
     Witnesses ``StateParadigm.TREE_MODULE`` across deep ``MLP``, ``CNN``, ``NanoGPT``, ``Gemma 4``,
     and ``Qwen 3`` hierarchies by partitioning ``Param`` leaves into ``trainable_params`` and
     ``BatchStat`` / ``Cache`` / ``Variable`` leaves into ``non_trainable_buffers`` via ``nnx.split``
-    (or ``FrozenDict`` collections for ``LinenBoundModule``) with zero-copy ``ZERO_FLAX_TENSOR_ISO``
-    conversions that preserve ``ProxyTensor`` handles intact.
+    (or ``FrozenDict`` collections for Linen modules, auto-binding ``(linen.Module, variables)`` pairs
+    via ``linen_module.bind(freeze(variables))``) with zero-copy ``ZERO_FLAX_TENSOR_ISO`` conversions
+    that preserve ``ProxyTensor`` handles intact.
 
     Args:
-        module: Live ``zero_flax.nnx.Module`` hierarchy or ``zero_flax.linen.LinenBoundModule``.
+        module: Live ``zero_flax.nnx.Module``, ``zero_flax.linen.LinenBoundModule``, or
+            ``(linen.Module, variables)`` tuple.
 
     Returns:
         ``Ok(FunctionalizedModule[FlaxDialectModule])`` or ``Err(CompilerDomainError)``.
     """
+    if isinstance(module, tuple):
+        linen_mod, raw_vars = module
+        return _functionalize_linen_bound_module(linen_mod.bind(freeze(raw_vars)))
     if isinstance(module, LinenBoundModule):
         return _functionalize_linen_bound_module(module)
 
@@ -889,6 +919,10 @@ ZERO_FLAX_EQUALITY_WITNESSES: DialectEqualityWitnesses[
     rng_eq=ZERO_FLAX_RNG_KEY_EQ,
 )
 
+ZERO_FLAX_SPATIAL_LAYOUT: SpatialLayout = dialect_default_spatial_layout("flax_nnx")
+ZERO_FLAX_CONV_KERNEL_LAYOUT: ConvKernelLayout = dialect_default_conv_kernel_layout("flax_nnx")
+ZERO_FLAX_STATE_PARADIGM: StateParadigm = StateParadigm.TREE_MODULE
+
 ZERO_FLAX_DIALECT_CONTRACT: FrontendDialectContract[
     JaxArray,
     Dtype,
@@ -897,8 +931,8 @@ ZERO_FLAX_DIALECT_CONTRACT: FrontendDialectContract[
     RngKey,
 ] = FrontendDialectContract(
     dialect_name="zero_flax",
-    spatial_layout=SpatialLayout.NHWC,
-    state_paradigm=StateParadigm.TREE_MODULE,
+    spatial_layout=ZERO_FLAX_SPATIAL_LAYOUT,
+    state_paradigm=ZERO_FLAX_STATE_PARADIGM,
     tensor_iso=ZERO_FLAX_TENSOR_ISO,
     dtype_codec=ZERO_FLAX_DTYPE_CODEC,
     device_codec=ZERO_FLAX_DEVICE_CODEC,
@@ -960,10 +994,18 @@ def verify_zero_flax_dialect_contract() -> Validation[NonEmpty[CompilerDomainErr
 __all__ = [
     "CANONICAL_FLAX_DTYPE_MAP",
     "COMPILER_TENSOR_VALUE_EQ",
+    "ConvKernelLayout",
+    "DeviceType",
     "FlaxDevice",
     "FlaxDialectModule",
     "ForwardRawOutput",
+    "LinenModuleVariablesPair",
     "SUPPORTED_FLAX_PLATFORMS",
+    "SpatialLayout",
+    "StateParadigm",
+    "Tier0DType",
+    "Tier0Device",
+    "ZERO_FLAX_CONV_KERNEL_LAYOUT",
     "ZERO_FLAX_DEVICE_CODEC",
     "ZERO_FLAX_DEVICE_EQ",
     "ZERO_FLAX_DIALECT_CONTRACT",
@@ -973,6 +1015,8 @@ __all__ = [
     "ZERO_FLAX_JAX_ARRAY_EQ",
     "ZERO_FLAX_RNG_KEY_EQ",
     "ZERO_FLAX_RNG_WITNESS",
+    "ZERO_FLAX_SPATIAL_LAYOUT",
+    "ZERO_FLAX_STATE_PARADIGM",
     "ZERO_FLAX_TENSOR_ISO",
     "build_default_flax_dialect_samples",
     "functionalize_nnx_module",

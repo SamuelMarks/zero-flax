@@ -545,7 +545,7 @@ class LinearGeneral(Module):
                 preferred_element_type=self.preferred_element_type,
             )
         elif (
-            is_currently_tracing()
+            is_currently_tracing(x, k)
             and len(rhs_batch_axes) == 0
             and len(norm_axes) == 1
             and norm_axes[0] == ndim - 1
@@ -556,7 +556,7 @@ class LinearGeneral(Module):
                 head_slices.append(linear_matmul_nd(x, k[:, h_idx, :]))
             out = ad_stack(head_slices, axis=x.ndim - 1)
         elif (
-            is_currently_tracing()
+            is_currently_tracing(x, k)
             and len(rhs_batch_axes) == 0
             and len(norm_axes) == 2
             and norm_axes == (ndim - 2, ndim - 1)
@@ -567,7 +567,7 @@ class LinearGeneral(Module):
                 acc_lg = acc_lg + linear_matmul_nd(x[..., h_idx, :], k[h_idx, :, :])
             out = acc_lg
         elif (
-            is_currently_tracing()
+            is_currently_tracing(x, k)
             and len(rhs_batch_axes) == 0
             and len(norm_axes) == 1
             and norm_axes[0] == ndim - 1

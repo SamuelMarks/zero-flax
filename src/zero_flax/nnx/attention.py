@@ -191,6 +191,37 @@ def _assert_axis_dim(tensor: JaxArray, axis: int, expected: int) -> None:
     assert_axis_dimension(tensor, axis, expected)
 
 
+def _maybe_repeat_kv_heads(kv_b: JaxArray, num_q_heads: int) -> JaxArray:
+    """Repeat key or value heads in contiguous groups to match ``num_q_heads`` for GQA.
+
+    Expands ``[kv_0, kv_1]`` with ``repeats = num_q_heads // num_kv_heads = 2`` into
+    ``[kv_0, kv_0, kv_1, kv_1]`` (``kv_i = h_i // repeats``), matching PyTorch ``repeat_kv``,
+    JAX ``dot_product_attention``, Gemma 4, and Qwen 3 Grouped-Query Attention semantics.
+
+    Args:
+        kv_b: Key or value tensor of shape ``(*batch, kv_len, num_kv_heads, head_dim)``.
+        num_q_heads: Number of query attention heads.
+
+    Returns:
+        Contiguously group-repeated ``JaxArray`` of shape ``(*batch, kv_len, num_q_heads, head_dim)``.
+    """
+    num_kv_heads = kv_b.shape[-2]
+    if num_q_heads == num_kv_heads or num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
+        return kv_b
+    repeats = num_q_heads // num_kv_heads
+    if is_ad_tracing():
+        heads: list[JaxArray] = []
+        for h_i in range(num_q_heads):
+            kv_i = h_i // repeats
+            heads.append(kv_b[..., kv_i, :])
+        return ad_stack(heads, axis=kv_b.ndim - 2)
+    expanded = ensure_array(jnp.expand_dims(kv_b, axis=-2))
+    bcast_shape = (*kv_b.shape[:-2], num_kv_heads, repeats, kv_b.shape[-1])
+    broadcasted = ensure_array(jnp.broadcast_to(expanded, bcast_shape))
+    target_shape = (*kv_b.shape[:-2], num_q_heads, kv_b.shape[-1])
+    return ensure_array(jnp.reshape(broadcasted, target_shape))
+
+
 def _compute_attention_weights(
     q_b: JaxArray,
     k_b: JaxArray,
@@ -207,7 +238,7 @@ def _compute_attention_weights(
 
     Args:
         q_b: Batched query tensor of shape ``(*batch, q_len, num_heads, head_dim)``.
-        k_b: Batched key tensor of shape ``(*batch, kv_len, num_heads, head_dim)``.
+        k_b: Batched key tensor of shape ``(*batch, kv_len, num_kv_heads, head_dim)``.
         bias: Optional additive attention bias.
         mask: Optional boolean attention mask.
         broadcast_dropout: Whether to broadcast dropout across batch and head dimensions.
@@ -220,10 +251,11 @@ def _compute_attention_weights(
     Returns:
         Attention weight tensor of shape ``(*batch, num_heads, q_len, kv_len)``.
     """
+    k_rep = _maybe_repeat_kv_heads(k_b, q_b.shape[-2])
     _, weights = sdpa_attention_core(
         q_b,
-        k_b,
-        k_b,
+        k_rep,
+        k_rep,
         scale=scale,
         bias=bias,
         mask=mask,
@@ -296,21 +328,8 @@ def dot_product_attention(
     assert_axis_dimension(k_b, -1, int(q_b.shape[-1]))
 
     num_q_heads = q_b.shape[-2]
-    num_kv_heads = k_b.shape[-2]
-    if num_q_heads != num_kv_heads and num_kv_heads > 0 and num_q_heads % num_kv_heads == 0:
-        repeats = num_q_heads // num_kv_heads
-        if is_ad_tracing():
-            k_heads: list[JaxArray] = []
-            v_heads: list[JaxArray] = []
-            for h_i in range(num_q_heads):
-                kv_i = h_i % num_kv_heads
-                k_heads.append(k_b[..., kv_i, :])
-                v_heads.append(v_b[..., kv_i, :])
-            k_b = ad_stack(k_heads, axis=k_b.ndim - 2)
-            v_b = ad_stack(v_heads, axis=v_b.ndim - 2)
-        else:
-            k_b = jnp.concatenate([k_b for _ in range(repeats)], axis=-2)
-            v_b = jnp.concatenate([v_b for _ in range(repeats)], axis=-2)
+    k_b = _maybe_repeat_kv_heads(k_b, num_q_heads)
+    v_b = _maybe_repeat_kv_heads(v_b, num_q_heads)
 
     attended, weights = sdpa_attention_core(
         q_b,
@@ -371,6 +390,11 @@ class MultiHeadAttention(Module):
     decode: Optional[bool]
     normalize_qk: bool
     qk_norm_type: QKNormKind
+    qk_norm_epsilon: float
+    qk_zero_centered_rmsnorm: bool
+    use_rotary_embedding: bool
+    rope_theta: float
+    is_causal: bool
     keep_rngs: bool
     rngs: Optional[Union[Rngs, RngStream]]
     query: LinearGeneral
@@ -379,6 +403,7 @@ class MultiHeadAttention(Module):
     out: LinearGeneral
     query_ln: Optional[QKNormLayerType]
     key_ln: Optional[QKNormLayerType]
+    rope: Optional[RoPE]
     cached_key: Optional[Cache[JaxArray]]
     cached_value: Optional[Cache[JaxArray]]
     cache_index: Optional[Cache[Union[int, JaxArray]]]
@@ -425,6 +450,11 @@ class MultiHeadAttention(Module):
         qkv_dot_general_cls: Optional[type[DotGeneralT]] = None,
         out_dot_general_cls: Optional[type[DotGeneralT]] = None,
         out_dot_general: DotGeneralLike = None,
+        use_rotary_embedding: bool = False,
+        rope_theta: float = 10000.0,
+        qk_norm_epsilon: float = 1e-6,
+        qk_zero_centered_rmsnorm: bool = False,
+        is_causal: bool = False,
     ) -> None:
         r"""Initialize a MultiHeadAttention layer.
 
@@ -467,6 +497,11 @@ class MultiHeadAttention(Module):
             qkv_dot_general_cls: Optional ``DotGeneralT`` class for Q/K/V projections.
             out_dot_general_cls: Optional ``DotGeneralT`` class for the output projection.
             out_dot_general: Optional ``dot_general`` callable for the output projection.
+            use_rotary_embedding: Whether to apply ``RoPE`` to projected queries and keys.
+            rope_theta: Base rotational period $\theta$ when ``use_rotary_embedding=True``.
+            qk_norm_epsilon: Numerical stability epsilon for ``query_ln`` and ``key_ln``.
+            qk_zero_centered_rmsnorm: Whether ``RMSNorm`` Q/K normalizers use ``(1.0 + scale)``.
+            is_causal: Whether to apply a lower-triangular causal attention mask by default.
 
         Raises:
             ValueError: If ``qkv_features`` is not divisible by ``num_heads``, if
@@ -533,6 +568,11 @@ class MultiHeadAttention(Module):
                 )
             )
         self.qk_norm_type = "rmsnorm" if qk_norm_type == "rmsnorm" else "layernorm"
+        self.qk_norm_epsilon = float(qk_norm_epsilon)
+        self.qk_zero_centered_rmsnorm = bool(qk_zero_centered_rmsnorm)
+        self.use_rotary_embedding = bool(use_rotary_embedding)
+        self.rope_theta = float(rope_theta)
+        self.is_causal = bool(is_causal)
         self.keep_rngs = bool(keep_rngs)
         if self.keep_rngs and isinstance(rngs, (Rngs, RngStream)):
             self.rngs = self.register_child("rngs", rngs)
@@ -633,11 +673,13 @@ class MultiHeadAttention(Module):
                     "query_ln",
                     RMSNorm(
                         self.head_dim,
+                        epsilon=self.qk_norm_epsilon,
                         dtype=dtype,
                         param_dtype=param_dtype,
                         promote_dtype=ln_promote_dtype,
                         rngs=init_rngs,
                         scale_metadata=query_ln_scale_metadata,
+                        zero_centered=self.qk_zero_centered_rmsnorm,
                     ),
                 )
             else:
@@ -645,6 +687,7 @@ class MultiHeadAttention(Module):
                     "query_ln",
                     LayerNorm(
                         self.head_dim,
+                        epsilon=self.qk_norm_epsilon,
                         dtype=dtype,
                         param_dtype=param_dtype,
                         use_bias=False,
@@ -663,11 +706,13 @@ class MultiHeadAttention(Module):
                     "key_ln",
                     RMSNorm(
                         self.head_dim,
+                        epsilon=self.qk_norm_epsilon,
                         dtype=dtype,
                         param_dtype=param_dtype,
                         promote_dtype=ln_promote_dtype,
                         rngs=init_rngs,
                         scale_metadata=key_ln_scale_metadata,
+                        zero_centered=self.qk_zero_centered_rmsnorm,
                     ),
                 )
             else:
@@ -675,6 +720,7 @@ class MultiHeadAttention(Module):
                     "key_ln",
                     LayerNorm(
                         self.head_dim,
+                        epsilon=self.qk_norm_epsilon,
                         dtype=dtype,
                         param_dtype=param_dtype,
                         use_bias=False,
@@ -686,6 +732,11 @@ class MultiHeadAttention(Module):
         else:
             self.query_ln = None
             self.key_ln = None
+
+        if self.use_rotary_embedding:
+            self.rope = self.register_child("rope", RoPE(theta=self.rope_theta))
+        else:
+            self.rope = None
 
         self.cached_key = None
         self.cached_value = None
@@ -738,6 +789,8 @@ class MultiHeadAttention(Module):
         rngs: Optional[Union[Rngs, RngStream]] = None,
         sow_weights: bool = False,
         decode: Optional[bool] = None,
+        positions: Optional[ArrayLike] = None,
+        is_causal: Optional[bool] = None,
     ) -> JaxArray:
         r"""Compute multi-head scaled dot-product attention over ``(inputs_q, inputs_k, inputs_v)``.
 
@@ -750,6 +803,8 @@ class MultiHeadAttention(Module):
             rngs: Optional RNG stream(s) for attention dropout.
             sow_weights: Whether to record intermediate attention weights in ``self.attention_weights``.
             decode: Optional override for ``self.decode``.
+            positions: Optional explicit rotary position indices forwarded when ``use_rotary_embedding=True``.
+            is_causal: Optional override for ``self.is_causal``.
 
         Returns:
             Output ``JaxArray`` of shape ``(*inputs_q.shape[:-1], out_features)``.
@@ -824,6 +879,10 @@ class MultiHeadAttention(Module):
             q_proj = ensure_array(self.query_ln(q_proj))
             k_proj = ensure_array(self.key_ln(k_proj))
 
+        if self.use_rotary_embedding and self.rope is not None:
+            q_proj = self.rope(q_proj, positions=positions)
+            k_proj = self.rope(k_proj, positions=positions)
+
         do_decode = bool(decode if decode is not None else self.decode)
         if do_decode:
             if self.cached_key is None or self.cached_value is None or self.cache_index is None:
@@ -885,6 +944,7 @@ class MultiHeadAttention(Module):
                 mask = k_pos <= q_pos
 
         det = bool(deterministic if deterministic is not None else self.deterministic)
+        eff_causal = bool(self.is_causal if is_causal is None else is_causal) and not do_decode
         eff_rngs = rngs if rngs is not None else self.rngs
         drop_key = (
             resolve_rng_key(eff_rngs, "dropout") if not det and self.dropout_rate > 0.0 else None
@@ -900,6 +960,7 @@ class MultiHeadAttention(Module):
                     dropout_rng=drop_key,
                     dropout_rate=self.dropout_rate,
                     deterministic=det,
+                    is_causal=eff_causal,
                 )
                 self.attention_weights = self.register_variable(
                     "attention_weights", Intermediate(sown_w)
@@ -931,6 +992,7 @@ class MultiHeadAttention(Module):
                 dtype=self.dtype,
                 precision=self.precision,
                 module=self if sow_weights else None,
+                is_causal=eff_causal,
             )
             if sow_weights:
                 sown_var = self._variables["attention_weights"]
@@ -1066,6 +1128,9 @@ class RoPE(Module):
         return rope_concat_last_axis([rot_x1, rot_x2], 2 * half_dim)
 
 
+RotaryEmbedding = RoPE
+
+
 class PReLU(Module):
     r"""Parametric Rectified Linear Unit ($	ext{PReLU}(x) = \max(0, x) + a \min(0, x)$).
 
@@ -1142,6 +1207,7 @@ __all__ = [
     "QKNormKind",
     "QKNormLayerType",
     "RoPE",
+    "RotaryEmbedding",
     "combine_masks",
     "default_bias_init",
     "dot_product_attention",

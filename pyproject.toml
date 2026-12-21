@@ -129,10 +129,13 @@ disallow_untyped_decorators = false
 
 [[tool.mypy.overrides]]
 module = [
+    "ml_switcheroo_types",
+    "ml_switcheroo_types.*",
     "ml_switcheroo_ir",
     "ml_switcheroo_ir.*",
     "ml_switcheroo_compiler",
     "ml_switcheroo_compiler.*",
+    "ml_ecosystem_snapshots",
     "ml_ecosystem_snapshots.*",
     "zero_jax",
     "zero_jax.*",

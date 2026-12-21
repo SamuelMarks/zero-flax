@@ -17,7 +17,6 @@ from ml_switcheroo_compiler.contracts import trace_functionalized_module_to_prov
 from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
 from ml_switcheroo_compiler.core.tensor import TensorConfig, ensure_tensor
-from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor, trace_callable_to_proven_graph
 from ml_switcheroo_compiler.transforms.pass_manager import PassManager
 from ml_switcheroo_ir import DType as IRDType
@@ -454,13 +453,18 @@ def _resolve_sharding_arg(
     return None
 
 
-def _is_currently_tracing() -> bool:
+def _is_currently_tracing(*tensors: JaxArray) -> bool:
     """Return whether ``ml_switcheroo_compiler`` graph tracing is currently active.
 
+    Args:
+        *tensors: Optional ``JaxArray`` operands checked for ``ProxyTensor`` backing.
+
     Returns:
-        ``True`` if ``_tracer.is_tracing`` is active, else ``False``.
+        ``True`` if tracing is active, ``not eager_mode``, or any operand is symbolic.
     """
-    return bool(_tracer.is_tracing)
+    from zero_flax._ad_ops import is_currently_tracing
+
+    return is_currently_tracing(*tensors)
 
 
 def _coerce_transform_output(raw: JaxPyTree) -> TransformOutput:
@@ -774,7 +778,7 @@ class Jit(Module):
         arr_args = tuple(ensure_array(a) for a in args)
         arr_kwargs = {k: ensure_array(v) for k, v in kwargs.items()}
 
-        if _is_currently_tracing():
+        if _is_currently_tracing(*arr_args, *arr_kwargs.values()):
             if isinstance(self.wrapped_module, Module):
                 gdef, st = split(self.wrapped_module)
                 reconstructed = merge(gdef, st)

@@ -1,12 +1,13 @@
-"""Algebraic Monoid, Eq, HashableWitness, Pretty, FrozenTensorArchive, ProvenGraph, and multi-zero-* bridges.
+"""Algebraic Monoid, Eq, Ord, PyTree, ShardingLattice, FrozenTensorArchive, ProvenGraph, and multi-zero-* bridges.
 
 This module provides explicit typeclass instances for `FrozenDict`, `State`, `Variable`,
 and `Filter` (`STATE_MERGE_MONOID`, `FROZEN_DICT_MONOID`, `FILTER_ALL_MONOID`,
-`FILTER_ANY_MONOID`), `FrozenTensorArchive` binary wire codecs for `nnx.State`,
-cumulative covariant `ProvenGraph` IR verification (`AcyclicSortedPhase` ->
-`AcyclicAndSchemaPhase` -> `AcyclicSchemaShardingPhase`), and a pure functional
-end-to-end training & checkpointing witness integrating `zero-jax`, `zero-chex`,
-`zero-optax`, and `zero-orbax`.
+`FILTER_ANY_MONOID`, `STATE_PYTREE_TYPECLASS`, `FROZEN_DICT_PYTREE_TYPECLASS`,
+`SHAPE_TUPLE_EQ`, `SHAPE_TUPLE_ORD`), Tier-0 `TreeDef` and `SHARDING_LATTICE`
+projections, `FrozenTensorArchive` binary wire codecs for `nnx.State`, cumulative
+covariant `ProvenGraph` IR verification (`AcyclicSortedPhase` -> `AcyclicAndSchemaPhase`
+-> `AcyclicSchemaShardingPhase`), and a pure functional end-to-end training &
+checkpointing witness integrating `zero-jax`, `zero-chex`, `zero-optax`, and `zero-orbax`.
 """
 
 from __future__ import annotations
@@ -26,35 +27,58 @@ from ml_switcheroo_ir import (
     ACYCLIC_CANONICAL_OPTIMIZE_PIPELINE,
     FROZEN_LOGICAL_GRAPH_EQ,
     FROZEN_LOGICAL_GRAPH_HASH,
-    AcyclicAndSchemaPhase,
-    AcyclicSchemaShardingPhase,
-    AcyclicSortedPhase,
-    CodecError,
-    Eq,
-    Err,
     FrozenLogicalGraph,
-    GraphCycleDiagnosticError,
-    HashableWitness,
-    Invalid,
     LogicalGraph,
-    Monoid,
-    NodeId,
-    Ok,
-    Pretty,
     ProvenGraph,
-    Result,
-    SchemaValidationBatchError,
-    Semigroup,
-    ShardingValidationBatchError,
     freeze_graph,
     prove_acyclic_sorted,
     thaw_graph,
     upgrade_to_schema_valid,
     upgrade_to_sharding_valid,
 )
-from ml_switcheroo_ir.typeclasses.algebra import (
+from ml_switcheroo_types import (
     BOOL_ALL_MONOID,
     BOOL_ANY_MONOID,
+    FLOAT_EQ,
+    FLOAT_HASH,
+    FLOAT_ORD,
+    INT_EQ,
+    INT_ORD,
+    SHARDING_LATTICE,
+    TREE_DEF_EQ,
+    TREE_DEF_HASH,
+    TREE_DEF_PRETTY,
+    AcyclicAndSchemaPhase,
+    AcyclicSchemaShardingPhase,
+    AcyclicSortedPhase,
+    AuxData,
+    CodecError,
+    Eq,
+    Err,
+    GraphCycleDiagnosticError,
+    HashableWitness,
+    Invalid,
+    LogicalMesh,
+    Monoid,
+    NodeId,
+    NonEmpty,
+    Ok,
+    Ord,
+    Ordering,
+    PartitionSpec,
+    Pretty,
+    PyTreeNodeTypeclass,
+    Result,
+    SchemaValidationBatchError,
+    Semigroup,
+    ShardingLatticeElem,
+    ShardingValidationBatchError,
+    TreeDef,
+    Valid,
+    Validation,
+    format_ir_domain_error,
+    tuple_eq,
+    tuple_ord,
 )
 from zero_jax import numpy as jnp
 from zero_jax._types import PyTree as JaxPyTree
@@ -65,7 +89,7 @@ from zero_flax._algebra.errors import (
     ShapeDimensionDomainFault,
     ZeroFlaxDomainError,
 )
-from zero_flax.core import FrozenDict, pretty_repr
+from zero_flax.core import FrozenDict, FrozenEntry, pretty_repr
 from zero_flax.nnx.filterlib import All, AnyFilter, Everything, Filter, Nothing
 from zero_flax.nnx.linear import Linear
 from zero_flax.nnx.module import merge as nnx_merge
@@ -103,6 +127,9 @@ FILTER_ANY_MONOID: Monoid[Filter] = Monoid(
     semigroup=Semigroup(combine=lambda lhs, rhs: AnyFilter(lhs, rhs)),
 )
 
+SHAPE_TUPLE_EQ: Eq[tuple[int, ...]] = tuple_eq(INT_EQ)
+SHAPE_TUPLE_ORD: Ord[tuple[int, ...]] = tuple_ord(INT_ORD)
+
 
 def _frozen_dicts_equal(lhs: FrozenDict, rhs: FrozenDict) -> bool:
     """Compare two ``FrozenDict`` mappings recursively without relying on NumPy truthiness.
@@ -126,7 +153,11 @@ def _frozen_dicts_equal(lhs: FrozenDict, rhs: FrozenDict) -> bool:
             if not lv.same_value_and_metadata(rv):
                 return False
         elif isinstance(lv, JaxArray) and isinstance(rv, JaxArray):
-            if lv.shape != rv.shape or str(lv.dtype) != str(rv.dtype) or lv.tolist() != rv.tolist():
+            if (
+                not SHAPE_TUPLE_EQ.eq(lv.shape, rv.shape)
+                or str(lv.dtype) != str(rv.dtype)
+                or lv.tolist() != rv.tolist()
+            ):
                 return False
         elif type(lv) is not type(rv) or lv != rv:
             return False
@@ -155,7 +186,11 @@ def _states_equal(lhs: State, rhs: State) -> bool:
             if not lv.same_value_and_metadata(rv):
                 return False
         elif isinstance(lv, JaxArray) and isinstance(rv, JaxArray):
-            if lv.shape != rv.shape or str(lv.dtype) != str(rv.dtype) or lv.tolist() != rv.tolist():
+            if (
+                not SHAPE_TUPLE_EQ.eq(lv.shape, rv.shape)
+                or str(lv.dtype) != str(rv.dtype)
+                or lv.tolist() != rv.tolist()
+            ):
                 return False
         elif type(lv) is not type(rv) or lv != rv:
             return False
@@ -189,6 +224,150 @@ STATE_PRETTY: Pretty[State] = Pretty(render=repr)
 
 VARIABLE_EQ: Eq[VariableBase] = Eq(eq=_variables_equal)
 VARIABLE_PRETTY: Pretty[VariableBase] = Pretty(render=repr)
+
+
+def _flatten_state_pytree(state: State) -> tuple[Sequence[LeafStateEntry], AuxData]:
+    """Flatten a hierarchical ``nnx.State`` into sorted leaf entries and dot-joined path keys.
+
+    Args:
+        state: Hierarchical ``nnx.State`` container to flatten.
+
+    Returns:
+        Pair ``(children_leaves, sorted_dot_keys_aux)``.
+    """
+    flat = state.flat_state()
+    sorted_keys = tuple(sorted(flat.keys()))
+    children: tuple[LeafStateEntry, ...] = tuple(flat[k] for k in sorted_keys)
+    return children, sorted_keys
+
+
+def _unflatten_state_pytree(
+    aux: AuxData,
+    children: Sequence[LeafStateEntry],
+) -> State:
+    """Reconstruct a hierarchical ``nnx.State`` from ``aux`` dot-joined path keys and ``children``.
+
+    Args:
+        aux: Static auxiliary tuple of dot-joined path strings.
+        children: Ordered leaf entries aligned with ``aux``.
+
+    Returns:
+        Reconstructed ``nnx.State`` hierarchy.
+    """
+    keys = tuple(str(k) for k in aux) if isinstance(aux, tuple) else ()
+    return State.from_flat_state(dict(zip(keys, children, strict=False)))
+
+
+STATE_PYTREE_TYPECLASS: PyTreeNodeTypeclass[State, LeafStateEntry] = PyTreeNodeTypeclass(
+    node_type=State,
+    flatten_fn=_flatten_state_pytree,
+    unflatten_fn=_unflatten_state_pytree,
+)
+
+
+def _flatten_frozen_dict_pytree(fd: FrozenDict) -> tuple[Sequence[FrozenEntry], AuxData]:
+    """Flatten top-level entries of a ``FrozenDict`` in deterministic sorted key order.
+
+    Args:
+        fd: Immutable ``FrozenDict`` container to flatten.
+
+    Returns:
+        Pair ``(children_entries, sorted_keys_aux)``.
+    """
+    sorted_keys = tuple(sorted(fd.keys()))
+    children: tuple[FrozenEntry, ...] = tuple(fd[k] for k in sorted_keys)
+    return children, sorted_keys
+
+
+def _unflatten_frozen_dict_pytree(
+    aux: AuxData,
+    children: Sequence[FrozenEntry],
+) -> FrozenDict:
+    """Reconstruct a ``FrozenDict`` from ``aux`` sorted key strings and ``children``.
+
+    Args:
+        aux: Static auxiliary tuple of key strings.
+        children: Ordered ``FrozenEntry`` values aligned with ``aux``.
+
+    Returns:
+        Reconstructed ``FrozenDict`` container.
+    """
+    keys = tuple(str(k) for k in aux) if isinstance(aux, tuple) else ()
+    return FrozenDict(dict(zip(keys, children, strict=False)))
+
+
+FROZEN_DICT_PYTREE_TYPECLASS: PyTreeNodeTypeclass[FrozenDict, FrozenEntry] = PyTreeNodeTypeclass(
+    node_type=FrozenDict,
+    flatten_fn=_flatten_frozen_dict_pytree,
+    unflatten_fn=_unflatten_frozen_dict_pytree,
+)
+
+
+def state_to_tree_def(state: State) -> TreeDef:
+    """Build a canonical Tier-0 ``TreeDef`` structural descriptor for an ``nnx.State`` hierarchy.
+
+    Args:
+        state: Hierarchical ``nnx.State`` container.
+
+    Returns:
+        Immutable ``TreeDef`` witnessing the ``State`` container hierarchy and sorted keys.
+    """
+    sorted_keys = tuple(sorted(state.keys()))
+    child_defs: list[TreeDef] = []
+    for key in sorted_keys:
+        entry = state[key]
+        if isinstance(entry, State):
+            child_defs.append(state_to_tree_def(entry))
+        else:
+            child_defs.append(TreeDef(node_type=type(None)))
+    return TreeDef(
+        node_type=State,
+        children_defs=tuple(child_defs),
+        keys=sorted_keys,
+    )
+
+
+def partition_spec_to_lattice_elem(spec: PartitionSpec | None) -> ShardingLatticeElem:
+    """Project an optional Tier-0 ``PartitionSpec`` onto a canonical ``ShardingLatticeElem``.
+
+    Args:
+        spec: Optional ``PartitionSpec`` mapping tensor dimensions to logical mesh axes.
+
+    Returns:
+        ``ShardingLatticeElem.bottom()`` when ``spec is None``, canonicalized
+        ``ShardingLatticeElem`` for atomic axes, or ``ShardingLatticeElem.top()`` for
+        compound sub-axis tuples.
+    """
+    if spec is None:
+        return ShardingLatticeElem.bottom()
+    axes: list[str | None] = []
+    for ax in spec.axes:
+        if ax is None or isinstance(ax, str):
+            axes.append(ax)
+        elif isinstance(ax, int):
+            axes.append(str(ax))
+        else:
+            return ShardingLatticeElem.top()
+    return ShardingLatticeElem.from_axes(axes)
+
+
+def join_partition_specs_on_lattice(
+    lhs: PartitionSpec | None,
+    rhs: PartitionSpec | None,
+) -> ShardingLatticeElem:
+    """Compute the SPMD ``SHARDING_LATTICE.join`` across two ``PartitionSpec`` annotations.
+
+    Args:
+        lhs: First optional ``PartitionSpec``.
+        rhs: Second optional ``PartitionSpec``.
+
+    Returns:
+        Least upper bound ``ShardingLatticeElem`` under ``SHARDING_LATTICE``.
+    """
+    return SHARDING_LATTICE.join(
+        partition_spec_to_lattice_elem(lhs),
+        partition_spec_to_lattice_elem(rhs),
+    )
 
 
 def _extract_leaf_value(entry: LeafStateEntry) -> VariableValue:
@@ -650,39 +829,81 @@ def execute_checked_grain_train_step(
 
 
 __all__ = [
+    "AcyclicAndSchemaPhase",
+    "AcyclicSchemaShardingPhase",
+    "AcyclicSortedPhase",
+    "AuxData",
     "BOOL_ALL_MONOID",
     "BOOL_ANY_MONOID",
+    "CodecError",
+    "Eq",
+    "Err",
     "FILTER_ALL_MONOID",
     "FILTER_ANY_MONOID",
+    "FLOAT_EQ",
+    "FLOAT_HASH",
+    "FLOAT_ORD",
     "FROZEN_DICT_EQ",
     "FROZEN_DICT_HASH",
     "FROZEN_DICT_MONOID",
     "FROZEN_DICT_PRETTY",
+    "FROZEN_DICT_PYTREE_TYPECLASS",
     "FROZEN_LOGICAL_GRAPH_EQ",
     "FROZEN_LOGICAL_GRAPH_HASH",
     "FROZEN_TENSOR_ARCHIVE_CODEC",
-    "AcyclicAndSchemaPhase",
-    "AcyclicSchemaShardingPhase",
-    "AcyclicSortedPhase",
     "FrozenLogicalGraph",
     "FrozenTensorArchive",
+    "GraphCycleDiagnosticError",
+    "HashableWitness",
+    "INT_EQ",
+    "INT_ORD",
+    "Invalid",
+    "LogicalMesh",
+    "Monoid",
+    "NodeId",
+    "NonEmpty",
+    "Ok",
+    "Ord",
+    "Ordering",
+    "PartitionSpec",
+    "Pretty",
     "ProvenGraph",
+    "PyTreeNodeTypeclass",
+    "Result",
+    "SHAPE_TUPLE_EQ",
+    "SHAPE_TUPLE_ORD",
+    "SHARDING_LATTICE",
     "STATE_EQ",
     "STATE_MERGE_MONOID",
     "STATE_PRETTY",
+    "STATE_PYTREE_TYPECLASS",
+    "Semigroup",
+    "ShardingLatticeElem",
+    "TREE_DEF_EQ",
+    "TREE_DEF_HASH",
+    "TREE_DEF_PRETTY",
+    "TreeDef",
     "VARIABLE_EQ",
     "VARIABLE_PRETTY",
+    "Valid",
+    "Validation",
     "compile_verified_flax_graph",
     "decode_state_archive_bytes",
     "encode_state_archive_bytes",
     "execute_checked_grain_train_step",
+    "format_ir_domain_error",
     "freeze_flax_graph",
+    "join_partition_specs_on_lattice",
     "optimize_proven_flax_graph",
+    "partition_spec_to_lattice_elem",
     "prove_flax_graph_acyclic",
     "state_leaves_all",
     "state_leaves_any",
     "state_to_frozen_tensor_archive",
+    "state_to_tree_def",
     "thaw_flax_graph",
+    "tuple_eq",
+    "tuple_ord",
     "upgrade_flax_graph_schema",
     "upgrade_flax_graph_sharding",
 ]

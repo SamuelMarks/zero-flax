@@ -1,33 +1,51 @@
 """Validated NewType domain identifiers and total smart constructors for zero-flax.
 
-This module defines strongly typed `NewType` wrappers (`PositiveFeatureDim`,
-`PositiveGroupCount`, `PositiveStepCount`, `UnitDropoutRate`, `CanonicalAxisIndex`,
-`ValidatedTensorShape`, `EinsumEquation`, `RngCollectionName`) constructed via
-pure smart constructors returning `Result[ZeroFlaxDomainError, T]` or applicative
-`Validation[NonEmpty[ZeroFlaxDomainError], T]`, explicitly rejecting `bool`
-values masquerading as `int` or `float`.
+This module deduplicates refined domain identifiers (`PositiveInt`, `NonNegativeInt`,
+`CanonicalAxisIndex`, `ValidatedShape`, `NonNegativeFloat`, `UnitIntervalFloat`,
+`SeedU32`, `MeshAxisName`, `NodeId`, `OpName`, `SsaValueName`, and IEEE-754 float
+witnesses `FLOAT_EQ`, `FLOAT_ORD`, `FLOAT_HASH`) onto Tier-0 `ml-switcheroo-types`
+`v0.0.2`, while providing Flax-domain `NewType` wrappers (`PositiveFeatureDim`,
+`PositiveGroupCount`, `PositiveStepCount`, `UnitDropoutRate`, `ValidatedTensorShape`,
+`EinsumEquation`, `RngCollectionName`) and pure smart constructors returning
+`Result[ZeroFlaxDomainError, T]` or applicative `Validation[NonEmpty[ZeroFlaxDomainError], T]`.
 """
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from typing import NewType
 
-from ml_switcheroo_ir import (
+from ml_switcheroo_types import (
+    FLOAT_EQ,
+    FLOAT_HASH,
+    FLOAT_ORD,
+    CanonicalAxisIndex,
     Err,
     Invalid,
     MeshAxisName,
     NodeId,
     NonEmpty,
+    NonNegativeFloat,
+    NonNegativeInt,
     Ok,
     OpName,
+    PositiveInt,
     Result,
+    SeedU32,
     SsaValueName,
+    UnitIntervalFloat,
     Valid,
+    ValidatedShape,
     Validation,
     is_non_bool_int,
     normalize_axis,
+    parse_canonical_axis,
+    parse_non_negative_float,
+    parse_non_negative_int,
+    parse_positive_int,
+    parse_seed_u32,
+    parse_unit_interval_float,
+    validate_concrete_shape,
 )
 
 from zero_flax._errors import (
@@ -38,12 +56,11 @@ from zero_flax._errors import (
     ZeroFlaxDomainError,
 )
 
-PositiveFeatureDim = NewType("PositiveFeatureDim", int)
-PositiveGroupCount = NewType("PositiveGroupCount", int)
-PositiveStepCount = NewType("PositiveStepCount", int)
-UnitDropoutRate = NewType("UnitDropoutRate", float)
-CanonicalAxisIndex = NewType("CanonicalAxisIndex", int)
-ValidatedTensorShape = NewType("ValidatedTensorShape", tuple[int, ...])
+PositiveFeatureDim = NewType("PositiveFeatureDim", PositiveInt)
+PositiveGroupCount = NewType("PositiveGroupCount", PositiveInt)
+PositiveStepCount = NewType("PositiveStepCount", PositiveInt)
+UnitDropoutRate = NewType("UnitDropoutRate", UnitIntervalFloat)
+ValidatedTensorShape = NewType("ValidatedTensorShape", ValidatedShape)
 EinsumEquation = NewType("EinsumEquation", str)
 RngCollectionName = NewType("RngCollectionName", str)
 
@@ -63,7 +80,8 @@ def validate_positive_feature_dim(
     Returns:
         ``Ok(PositiveFeatureDim)`` when ``dim >= 1``, or ``Err(HyperparameterDomainFault)``.
     """
-    if not is_non_bool_int(dim) or dim <= 0:
+    parsed = parse_positive_int(dim)
+    if isinstance(parsed, Err):
         return Err(
             HyperparameterDomainFault(
                 layer_name=layer_name,
@@ -73,7 +91,7 @@ def validate_positive_feature_dim(
                 detail=f"{param_name} must be a positive integer, got {dim!r}.",
             )
         )
-    return Ok(PositiveFeatureDim(int(dim)))
+    return Ok(PositiveFeatureDim(parsed.value))
 
 
 def validate_group_divisibility(
@@ -95,7 +113,8 @@ def validate_group_divisibility(
     Returns:
         ``Ok(PositiveGroupCount)`` when valid, or ``Err(HyperparameterDomainFault)``.
     """
-    if not is_non_bool_int(groups) or groups <= 0:
+    parsed_groups = parse_positive_int(groups)
+    if isinstance(parsed_groups, Err):
         msg = (
             custom_detail
             if custom_detail is not None
@@ -110,7 +129,11 @@ def validate_group_divisibility(
                 detail=msg,
             )
         )
-    if not is_non_bool_int(channels) or channels <= 0 or channels % groups != 0:
+    parsed_channels = parse_positive_int(channels)
+    if (
+        isinstance(parsed_channels, Err)
+        or int(parsed_channels.value) % int(parsed_groups.value) != 0
+    ):
         msg = (
             custom_detail
             if custom_detail is not None
@@ -125,7 +148,7 @@ def validate_group_divisibility(
                 detail=msg,
             )
         )
-    return Ok(PositiveGroupCount(int(groups)))
+    return Ok(PositiveGroupCount(parsed_groups.value))
 
 
 def validate_positive_steps(
@@ -143,7 +166,8 @@ def validate_positive_steps(
     Returns:
         ``Ok(PositiveStepCount)`` when ``steps >= 1``, or ``Err(HyperparameterDomainFault)``.
     """
-    if not is_non_bool_int(steps) or steps < 1:
+    parsed = parse_positive_int(steps)
+    if isinstance(parsed, Err):
         return Err(
             HyperparameterDomainFault(
                 layer_name=layer_name,
@@ -153,7 +177,7 @@ def validate_positive_steps(
                 detail=f"{param_name} must be >= 1, got {steps}.",
             )
         )
-    return Ok(PositiveStepCount(int(steps)))
+    return Ok(PositiveStepCount(parsed.value))
 
 
 def validate_unit_dropout_rate(
@@ -178,7 +202,8 @@ def validate_unit_dropout_rate(
             )
         )
     f_rate = float(rate)
-    if not math.isfinite(f_rate) or f_rate < 0.0 or f_rate > 1.0:
+    parsed = parse_unit_interval_float(f_rate)
+    if isinstance(parsed, Err):
         return Err(
             HyperparameterDomainFault(
                 layer_name="Dropout",
@@ -188,7 +213,7 @@ def validate_unit_dropout_rate(
                 detail=f"Dropout rate must be in [0.0, 1.0], got {f_rate}.",
             )
         )
-    return Ok(UnitDropoutRate(f_rate))
+    return Ok(UnitDropoutRate(parsed.value))
 
 
 def validate_canonical_axis(
@@ -196,7 +221,7 @@ def validate_canonical_axis(
     ndim: int,
     operation: str = "axis",
 ) -> Result[ZeroFlaxDomainError, CanonicalAxisIndex]:
-    """Normalize a signed axis index against ``ndim`` into ``[0, ndim - 1]``.
+    """Normalize a signed axis index against ``ndim`` into Tier-0 ``CanonicalAxisIndex`` in ``[0, ndim - 1]``.
 
     Args:
         axis: Signed integer axis index (rejects ``bool``).
@@ -215,7 +240,8 @@ def validate_canonical_axis(
                 detail=f"Invalid axis {axis!r} for tensor of rank {ndim} in {operation}.",
             )
         )
-    if axis < -ndim or axis >= ndim:
+    parsed = parse_canonical_axis(axis, ndim)
+    if isinstance(parsed, Err):
         return Err(
             ShapeDimensionDomainFault(
                 operation=operation,
@@ -224,16 +250,14 @@ def validate_canonical_axis(
                 detail=f"Axis {axis} out of bounds for rank {ndim} in {operation}.",
             )
         )
-    normed = normalize_axis(int(axis), int(ndim))
-    resolved = normed if isinstance(normed, int) else normed[0]
-    return Ok(CanonicalAxisIndex(resolved))
+    return Ok(parsed.value)
 
 
 def validate_tensor_shape(
     dims: Sequence[int],
     operation: str = "shape",
 ) -> Validation[NonEmpty[ZeroFlaxDomainError], ValidatedTensorShape]:
-    """Validate every dimension in ``dims`` applicatively, accumulating all errors via ``NonEmpty``.
+    """Validate every dimension in ``dims`` applicatively via Tier-0 ``validate_concrete_shape``.
 
     Args:
         dims: Candidate sequence of integer dimension sizes.
@@ -243,27 +267,24 @@ def validate_tensor_shape(
         ``Valid(ValidatedTensorShape)`` when every dimension is a non-negative non-bool ``int``,
         or ``Invalid(NonEmpty[ZeroFlaxDomainError])`` collecting all offending dimensions.
     """
-    faults: list[ZeroFlaxDomainError] = []
-    clean_dims: list[int] = []
-    raw_tuple = tuple(int(d) if isinstance(d, int) else -1 for d in dims)
-    for idx, dim in enumerate(dims):
-        if not is_non_bool_int(dim) or dim < 0:
-            faults.append(
-                ShapeDimensionDomainFault(
-                    operation=operation,
-                    expected="non-negative non-bool integer dimension",
-                    actual_shape=raw_tuple,
-                    detail=(
-                        f"Invalid dimension {dim!r} at axis {idx} for {operation} "
-                        f"(expected non-negative int)."
-                    ),
-                )
-            )
-        else:
-            clean_dims.append(int(dim))
-    if faults:
-        return Invalid(NonEmpty(head=faults[0], tail=tuple(faults[1:])))
-    return Valid(ValidatedTensorShape(tuple(clean_dims)))
+    validated = validate_concrete_shape(dims)
+    if isinstance(validated, Valid):
+        return Valid(ValidatedTensorShape(validated.value))
+    raw_tuple = tuple(int(d) for d in dims)
+    faults: list[ZeroFlaxDomainError] = [
+        ShapeDimensionDomainFault(
+            operation=operation,
+            expected="non-negative non-bool integer dimension",
+            actual_shape=raw_tuple,
+            detail=(
+                f"Invalid dimension {dim!r} at axis {idx} for {operation} "
+                f"(expected non-negative int)."
+            ),
+        )
+        for idx, dim in enumerate(dims)
+        if isinstance(parse_non_negative_int(dim), Err)
+    ]
+    return Invalid(NonEmpty(head=faults[0], tail=tuple(faults[1:])))
 
 
 def parse_einsum_equation(
@@ -339,19 +360,44 @@ def parse_rng_collection_name(
 __all__ = [
     "CanonicalAxisIndex",
     "EinsumEquation",
+    "Err",
+    "FLOAT_EQ",
+    "FLOAT_HASH",
+    "FLOAT_ORD",
+    "Invalid",
     "MeshAxisName",
     "NodeId",
+    "NonEmpty",
+    "NonNegativeFloat",
+    "NonNegativeInt",
+    "Ok",
     "OpName",
     "PositiveFeatureDim",
     "PositiveGroupCount",
+    "PositiveInt",
     "PositiveStepCount",
+    "Result",
     "RngCollectionName",
+    "SeedU32",
     "SsaValueName",
     "UnitDropoutRate",
+    "UnitIntervalFloat",
+    "Valid",
+    "ValidatedShape",
     "ValidatedTensorShape",
+    "Validation",
+    "is_non_bool_int",
+    "normalize_axis",
+    "parse_canonical_axis",
     "parse_einsum_equation",
+    "parse_non_negative_float",
+    "parse_non_negative_int",
+    "parse_positive_int",
     "parse_rng_collection_name",
+    "parse_seed_u32",
+    "parse_unit_interval_float",
     "validate_canonical_axis",
+    "validate_concrete_shape",
     "validate_group_divisibility",
     "validate_positive_feature_dim",
     "validate_positive_steps",

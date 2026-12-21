@@ -630,3 +630,61 @@ def test_pmap_parity() -> None:
     assert out.shape == (2, 3)
     expected = np.array([[3.0, 3.0, 3.0], [9.0, 9.0, 9.0]], dtype=np.float32)
     np.testing.assert_allclose(out, expected, rtol=1e-5)
+
+
+def test_tier0_pytree_sharding_and_layout_parity() -> None:
+    """Verify Tier-0 PyTreeNodeTypeclass, TreeDef, ShardingLatticeElem, and NHWC/HWIO layout parity."""
+    from zero_flax._algebra import (
+        FROZEN_DICT_EQ,
+        FROZEN_DICT_PYTREE_TYPECLASS,
+        SHARDING_LATTICE,
+        STATE_EQ,
+        STATE_PYTREE_TYPECLASS,
+        TREE_DEF_EQ,
+        ZERO_FLAX_CONV_KERNEL_LAYOUT,
+        ZERO_FLAX_SPATIAL_LAYOUT,
+        ZERO_FLAX_STATE_PARADIGM,
+        ConvKernelLayout,
+        PartitionSpec,
+        ShardingLatticeElem,
+        SpatialLayout,
+        StateParadigm,
+        join_partition_specs_on_lattice,
+        state_to_tree_def,
+    )
+    from zero_flax.core import FrozenDict
+
+    assert ZERO_FLAX_SPATIAL_LAYOUT == SpatialLayout.NHWC
+    assert ZERO_FLAX_CONV_KERNEL_LAYOUT == ConvKernelLayout.HWIO
+    assert ZERO_FLAX_STATE_PARADIGM == StateParadigm.TREE_MODULE
+
+    conv = zero_nnx.Conv(
+        in_features=2,
+        out_features=4,
+        kernel_size=(3, 3),
+        rngs=zero_nnx.Rngs(0),
+    )
+    assert conv.kernel.shape == (3, 3, 2, 4)
+
+    graphdef, state = zero_nnx.split(conv)
+    leaves, aux = STATE_PYTREE_TYPECLASS.flatten_fn(state)
+    rebuilt_state = STATE_PYTREE_TYPECLASS.unflatten_fn(aux, leaves)
+    assert STATE_EQ.eq(rebuilt_state, state)
+    assert TREE_DEF_EQ.eq(state_to_tree_def(state), state_to_tree_def(rebuilt_state))
+
+    rebuilt_conv = zero_nnx.merge(graphdef, rebuilt_state)
+    x = np.ones((1, 5, 5, 2), dtype=np.float32)
+    np.testing.assert_allclose(np.asarray(conv(x)), np.asarray(rebuilt_conv(x)), rtol=1e-5)
+
+    fd = FrozenDict({"kernel": conv.kernel.value})
+    fd_leaves, fd_aux = FROZEN_DICT_PYTREE_TYPECLASS.flatten_fn(fd)
+    assert FROZEN_DICT_EQ.eq(FROZEN_DICT_PYTREE_TYPECLASS.unflatten_fn(fd_aux, fd_leaves), fd)
+
+    joined = join_partition_specs_on_lattice(
+        PartitionSpec((None, None, "in", None)),
+        PartitionSpec((None, None, None, "out")),
+    )
+    assert joined == ShardingLatticeElem.from_axes((None, None, "in", "out"))
+    assert (
+        SHARDING_LATTICE.meet(joined, ShardingLatticeElem.bottom()) == ShardingLatticeElem.bottom()
+    )

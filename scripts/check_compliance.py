@@ -1,8 +1,8 @@
-"""API compliance verifier against `SEMANTIC_PLAN.md` and `ml-ecosystem-snapshots` v0.0.9.
+"""API compliance verifier against `SEMANTIC_PLAN.md` and `ml-ecosystem-snapshots` v0.0.11.
 
 This script verifies that:
 1. No duplicate `grain`, `chex`, `orbax`, or `optax` modules are defined inside `src/zero_flax/`.
-2. The bundled `flax_nnx_v0.12.12.json` snapshot in `ml-ecosystem-snapshots` v0.0.9 passes
+2. The bundled `flax_nnx_v0.12.12.json` snapshot in `ml-ecosystem-snapshots` v0.0.11 passes
    `prove_envelope_valid` -> `upgrade_to_hydrated` (`ProvenSnapshot[EnvelopeAndHydratedPhase]`)
    certification, and every `flax.nnx` class is implemented on `zero_flax.nnx` with all official
    parameters, parameter kinds, type annotations, defaults, and docstrings.
@@ -29,7 +29,7 @@ from ml_ecosystem_snapshots.proofs import (
     prove_envelope_valid,
     upgrade_to_hydrated,
 )
-from ml_switcheroo_ir import Err, Invalid, Ok, Result
+from ml_switcheroo_types import Err, Invalid, Ok, Result
 
 from zero_flax import nnx as zero_nnx
 from zero_flax.nnx.module import Module
@@ -85,7 +85,7 @@ NNX_CLASS_REGISTRY: Mapping[str, type[Module]] = {
 
 
 def _default_snapshot_path() -> Path:
-    """Resolve the path to ``flax_nnx_v0.12.12.json`` bundled in ``ml-ecosystem-snapshots`` v0.0.9.
+    """Resolve the path to ``flax_nnx_v0.12.12.json`` bundled in ``ml-ecosystem-snapshots`` v0.0.11.
 
     Returns:
         Path to ``flax_nnx_v0.12.12.json``.
@@ -184,11 +184,11 @@ def verify_snapshot_v009(
     registry: Mapping[str, type[Module]] = NNX_CLASS_REGISTRY,
     require_proven_envelope: bool = False,
 ) -> tuple[int, int, list[str]]:
-    """Validate ``zero_flax.nnx`` against ``flax.nnx`` entries in ``ml-ecosystem-snapshots`` v0.0.9.
+    """Validate ``zero_flax.nnx`` against ``flax.nnx`` entries in ``ml-ecosystem-snapshots`` v0.0.11.
 
     Ensures that every ``flax.nnx`` class in the snapshot exists in ``zero_flax.nnx`` and implements
     at a minimum every parameter, parameter kind, default presence, type annotation, and docstring
-    from the v0.0.9 snapshot (while allowing additional parameters/functions).
+    from the v0.0.11 snapshot (while allowing additional parameters/functions).
 
     Args:
         snapshot_path: Optional explicit path to ``flax_nnx_v0.12.12.json``.
@@ -351,7 +351,7 @@ def main(
     snapshot_path: Path | None = None,
     src_root: str = "src/zero_flax",
 ) -> int:
-    """Execute the API compliance check against `SEMANTIC_PLAN.md` and `ml-ecosystem-snapshots` v0.0.9.
+    """Execute the API compliance check against `SEMANTIC_PLAN.md` and `ml-ecosystem-snapshots` v0.0.11.
 
     Args:
         argv: Optional command-line arguments (optional path to ``SEMANTIC_PLAN.md``).
@@ -375,7 +375,7 @@ def main(
         require_proven_envelope=(snapshot_path is None),
     )
     if snap_errs:
-        print(f"Snapshot v0.0.9 Check Failed: {snap_ok}/{snap_total} classes compliant.")
+        print(f"Snapshot v0.0.11 Check Failed: {snap_ok}/{snap_total} classes compliant.")
         for err in snap_errs:
             print(f"  - {err}")
         return 1
@@ -383,7 +383,7 @@ def main(
     implemented, total, unimplemented = verify_semantic_plan(plan_file)
     if total == 0:
         print(
-            f"{plan_file} not found or empty; Snapshot v0.0.9 passed ({snap_ok}/{snap_total} classes)."
+            f"{plan_file} not found or empty; Snapshot v0.0.11 passed ({snap_ok}/{snap_total} classes)."
         )
         return 0
     if unimplemented:
@@ -394,7 +394,7 @@ def main(
 
     print(
         f"Compliance Check Passed! 100% compliant ({implemented}/{total} plan APIs, "
-        f"{snap_ok}/{snap_total} ml-ecosystem-snapshots v0.0.9 classes)."
+        f"{snap_ok}/{snap_total} ml-ecosystem-snapshots v0.0.11 classes)."
     )
     return 0
 
