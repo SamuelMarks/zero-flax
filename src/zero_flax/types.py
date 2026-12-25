@@ -71,6 +71,24 @@ VALID_DTYPE_STRINGS: frozenset[str] = frozenset(
     }
 )
 
+_CANONICAL_STR_TO_COMPILER_DTYPE: dict[str, CompilerDType] = {
+    "float32": CompilerDType.float32,
+    "float64": CompilerDType.float64,
+    "float16": CompilerDType.float16,
+    "bfloat16": CompilerDType.bfloat16,
+    "int32": CompilerDType.int32,
+    "int64": CompilerDType.int64,
+    "int16": CompilerDType.int16,
+    "int8": CompilerDType.int8,
+    "uint32": CompilerDType.uint32,
+    "uint64": CompilerDType.uint64,
+    "uint16": CompilerDType.uint16,
+    "uint8": CompilerDType.uint8,
+    "bool": CompilerDType.bool,
+    "complex64": CompilerDType.complex64,
+    "complex128": CompilerDType.complex128,
+}
+
 
 @runtime_checkable
 class ArrayProtocol(Protocol):
@@ -432,7 +450,7 @@ class Initializer:
         Returns:
             Initialized ``JaxArray`` instance.
         """
-        return self.fn(key, shape, dtype)
+        return ensure_array(self.fn(key, shape, dtype), dtype=dtype)
 
 
 InitializerLike: TypeAlias = Union[
@@ -811,7 +829,7 @@ def ensure_array(value: ArrayLike, dtype: Optional[DType] = None) -> JaxArray:
     """
     if value is None:
         clean_none_dt = sanitize_dtype_str(dtype)
-        none_res: JaxArray = jnp.asarray(0.0, dtype=clean_none_dt)
+        none_res: JaxArray = jnp.asarray(0.0, dtype=_CANONICAL_STR_TO_COMPILER_DTYPE[clean_none_dt])
         return none_res
     if isinstance(value, JaxArray) and dtype is None:
         return value
@@ -821,11 +839,14 @@ def ensure_array(value: ArrayLike, dtype: Optional[DType] = None) -> JaxArray:
         and 0 in value.shape
     ):
         clean_zero_dt = sanitize_dtype_str(dtype)
-        zero_res: JaxArray = jnp.zeros(tuple(int(d) for d in value.shape), dtype=clean_zero_dt)
+        zero_res: JaxArray = jnp.zeros(
+            tuple(int(d) for d in value.shape),
+            dtype=_CANONICAL_STR_TO_COMPILER_DTYPE[clean_zero_dt],
+        )
         return zero_res
     if dtype is not None:
         clean_dt = sanitize_dtype_str(dtype)
-        res_typed: JaxArray = jnp.asarray(value, dtype=clean_dt)
+        res_typed: JaxArray = jnp.asarray(value, dtype=_CANONICAL_STR_TO_COMPILER_DTYPE[clean_dt])
         return res_typed
     res_untyped: JaxArray = jnp.asarray(value)
     return res_untyped
@@ -886,7 +907,8 @@ def default_promote_dtype(
     out: list[JaxArray] = []
     for arr_item in converted:
         if arr_item is None:
-            out.append(jnp.zeros((0,), dtype=target_dt if target_dt is not None else "float32"))
+            eff_empty_dt = target_dt if target_dt is not None else "float32"
+            out.append(jnp.zeros((0,), dtype=_CANONICAL_STR_TO_COMPILER_DTYPE[eff_empty_dt]))
         elif target_dt is not None:
             out.append(ensure_array(arr_item, dtype=target_dt))
         else:
@@ -910,9 +932,10 @@ def default_kernel_init(
         Initialized weight ``JaxArray``.
     """
     eff_key: PRNGKeyLike = (0, 0) if key is None else key
+    target_dt = sanitize_dtype_str(dtype)
     init_fn = jnn_initializers.lecun_normal()
-    res: JaxArray = init_fn(eff_key, tuple(shape), sanitize_dtype_str(dtype))
-    return res
+    res: JaxArray = init_fn(eff_key, tuple(shape), target_dt)
+    return ensure_array(res, dtype=target_dt)
 
 
 def default_bias_init(
@@ -931,8 +954,9 @@ def default_bias_init(
         Zero-initialized ``JaxArray``.
     """
     eff_key: PRNGKeyLike = (0, 0) if key is None else key
-    res: JaxArray = jnn_initializers.zeros(eff_key, tuple(shape), sanitize_dtype_str(dtype))
-    return res
+    target_dt = sanitize_dtype_str(dtype)
+    res: JaxArray = jnn_initializers.zeros(eff_key, tuple(shape), target_dt)
+    return ensure_array(res, dtype=target_dt)
 
 
 def ones_init(
@@ -951,8 +975,9 @@ def ones_init(
         Ones-initialized ``JaxArray``.
     """
     eff_key: PRNGKeyLike = (0, 0) if key is None else key
-    res: JaxArray = jnn_initializers.ones(eff_key, tuple(shape), sanitize_dtype_str(dtype))
-    return res
+    target_dt = sanitize_dtype_str(dtype)
+    res: JaxArray = jnn_initializers.ones(eff_key, tuple(shape), target_dt)
+    return ensure_array(res, dtype=target_dt)
 
 
 def zeros_init(
@@ -971,8 +996,9 @@ def zeros_init(
         Zero-initialized ``JaxArray``.
     """
     eff_key: PRNGKeyLike = (0, 0) if key is None else key
-    res: JaxArray = jnn_initializers.zeros(eff_key, tuple(shape), sanitize_dtype_str(dtype))
-    return res
+    target_dt = sanitize_dtype_str(dtype)
+    res: JaxArray = jnn_initializers.zeros(eff_key, tuple(shape), target_dt)
+    return ensure_array(res, dtype=target_dt)
 
 
 def default_embed_init(
@@ -991,9 +1017,10 @@ def default_embed_init(
         Initialized embedding ``JaxArray``.
     """
     eff_key: PRNGKeyLike = (0, 0) if key is None else key
+    target_dt = sanitize_dtype_str(dtype)
     init_fn = jnn_initializers.variance_scaling(1.0, "fan_in", "normal", out_axis=0)
-    res: JaxArray = init_fn(eff_key, tuple(shape), sanitize_dtype_str(dtype))
-    return res
+    res: JaxArray = init_fn(eff_key, tuple(shape), target_dt)
+    return ensure_array(res, dtype=target_dt)
 
 
 def orthogonal_init(
@@ -1012,9 +1039,10 @@ def orthogonal_init(
         Initialized recurrent weight ``JaxArray``.
     """
     eff_key: PRNGKeyLike = (0, 0) if key is None else key
+    target_dt = sanitize_dtype_str(dtype)
     init_fn = jnn_initializers.orthogonal()
-    res: JaxArray = init_fn(eff_key, tuple(shape), sanitize_dtype_str(dtype))
-    return res
+    res: JaxArray = init_fn(eff_key, tuple(shape), target_dt)
+    return ensure_array(res, dtype=target_dt)
 
 
 def resolve_initializer(
@@ -1056,14 +1084,14 @@ def resolve_initializer(
         """
         clean_dt = sanitize_dtype_str(dtype)
         if sig_params == 2 and isinstance(init, TwoArgInitializerProtocol):
-            out = init(key, tuple(shape))
-        else:
-            out = (
-                init(key, tuple(shape), clean_dt)
-                if isinstance(init, InitializerProtocol)
-                else fallback(key, tuple(shape), clean_dt)
-            )
-        return ensure_array(out)
+            out_two = init(key, tuple(shape))
+            return ensure_array(out_two)
+        out = (
+            init(key, tuple(shape), clean_dt)
+            if isinstance(init, InitializerProtocol)
+            else fallback(key, tuple(shape), clean_dt)
+        )
+        return ensure_array(out, dtype=clean_dt)
 
     return _wrapped
 

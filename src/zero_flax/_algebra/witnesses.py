@@ -519,7 +519,7 @@ def decode_state_archive_bytes(
             )
         reshaped = ensure_array(
             jnp.reshape(
-                jnp.array(list(flat_vals), dtype=str(tmpl_arr.dtype)),
+                ensure_array(list(flat_vals), dtype=str(tmpl_arr.dtype)),
                 tmpl_arr.shape,
             ),
             dtype=str(tmpl_arr.dtype),

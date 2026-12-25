@@ -11,6 +11,8 @@ This script enforces:
    `scripts/`, and `tests/`.
 4. Every package declared in `requirements.txt` has at least one active import in
    `src/zero_flax/` ("Only depend if you use them").
+5. No distribution is declared more than once within or across `requirements.txt`,
+   `requirements-test.txt`, and `requirements-dev.txt`.
 """
 
 from __future__ import annotations
@@ -49,6 +51,12 @@ ALLOWED_TEST_AND_SCRIPT_3RD_PARTY: frozenset[str] = ALLOWED_RUNTIME_3RD_PARTY | 
 )
 
 FORBIDDEN_EVERYWHERE: frozenset[str] = frozenset({"ml_switcheroo", "zero_grain"})
+
+DEFAULT_MANIFEST_PATHS: tuple[Path, ...] = (
+    Path("requirements.txt"),
+    Path("requirements-test.txt"),
+    Path("requirements-dev.txt"),
+)
 
 DIST_TO_IMPORT_NAME: dict[str, str] = {
     "ml-switcheroo-types": "ml_switcheroo_types",
@@ -239,15 +247,42 @@ def check_manifest_used_deps(
     return violations
 
 
+def check_no_duplicate_manifest_deps(
+    manifest_paths: Sequence[Path] = DEFAULT_MANIFEST_PATHS,
+) -> list[str]:
+    """Verify no distribution is declared more than once within or across manifest files.
+
+    Args:
+        manifest_paths: Ordered sequence of requirement manifest paths to inspect.
+
+    Returns:
+        List of violation messages for any duplicate distribution declarations.
+    """
+    seen_first: dict[str, Path] = {}
+    violations: list[str] = []
+    for manifest_path in manifest_paths:
+        for dist in parse_manifest_distributions(manifest_path):
+            first_path = seen_first.get(dist)
+            if first_path is not None:
+                violations.append(
+                    f"{manifest_path}: duplicate dependency '{dist}' already declared in {first_path}"
+                )
+            else:
+                seen_first[dist] = manifest_path
+    return violations
+
+
 def main(
     argv: Sequence[str] | None = None,
     requirements_path: Path = Path("requirements.txt"),
+    manifest_paths: Sequence[Path] = DEFAULT_MANIFEST_PATHS,
 ) -> int:
     """Run bidirectional dependency isolation and manifest hygiene checks.
 
     Args:
         argv: Optional command-line file/directory arguments.
         requirements_path: Path to runtime ``requirements.txt`` checked when scanning default paths.
+        manifest_paths: Requirement manifest files checked for duplicate distribution entries.
 
     Returns:
         Exit code ``0`` if all files and manifests pass, ``1`` otherwise.
@@ -260,9 +295,12 @@ def main(
             all_passed = False
 
     if len(args) == 0 or "src/zero_flax" in args:
-        unused_errs = check_manifest_used_deps(requirements_path=requirements_path)
-        if unused_errs:
-            for err in unused_errs:
+        manifest_errs = [
+            *check_manifest_used_deps(requirements_path=requirements_path),
+            *check_no_duplicate_manifest_deps(manifest_paths=manifest_paths),
+        ]
+        if manifest_errs:
+            for err in manifest_errs:
                 print(f"Error: {err}")
             all_passed = False
 

@@ -1106,7 +1106,7 @@ class RNN(Module):
                 if tm
                 else (step_shape[0], 0, *step_shape[1:-1], self.cell.hidden_features)
             )
-            empty_seq: JaxArray = jnp.zeros(empty_shape, dtype=out_dt)
+            empty_seq: JaxArray = ensure_array(jnp.zeros(empty_shape), dtype=out_dt)
             if ret_c:
                 return carry, empty_seq
             return empty_seq

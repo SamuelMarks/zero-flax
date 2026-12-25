@@ -230,6 +230,14 @@ def test_check_deps_script(tmp_path: Path) -> None:
     assert len(check_deps.check_manifest_used_deps(bad_req, str(syntax_only_dir))) == 2
     assert check_deps.main(["src/zero_flax"], requirements_path=bad_req) == 1
 
+    dup_a = tmp_path / "dup_a.txt"
+    dup_b = tmp_path / "dup_b.txt"
+    dup_a.write_text("pytest>=7.0" + NL, encoding="utf-8")
+    dup_b.write_text("-r dup_a.txt" + NL + "pytest>=8.0" + NL, encoding="utf-8")
+    dup_errs = check_deps.check_no_duplicate_manifest_deps((dup_a, dup_b))
+    assert len(dup_errs) == 1
+    assert check_deps.main([], manifest_paths=(dup_a, dup_b)) == 1
+
 
 def _load_synthetic_bad_registry(tmp_path: Path) -> dict[str, type[Module]]:
     """Compile and load synthetic non-compliant Module classes from ``tmp_path`` without dunder mutation.
@@ -365,7 +373,10 @@ def test_check_compliance_script(tmp_path: Path) -> None:
     )
     assert hasattr_free_is_err(check_compliance.certify_flax_snapshot_result(invalid_hyd_snap))
 
-    custom_registry = _load_synthetic_bad_registry(tmp_path)
+    custom_registry = {
+        **_load_synthetic_bad_registry(tmp_path),
+        "Linear": zero_flax.nnx.Linear,
+    }
     bad_snap = tmp_path / "bad_snap.json"
     bad_snap.write_text(
         NL.join(
@@ -385,6 +396,11 @@ def test_check_compliance_script(tmp_path: Path) -> None:
                 '        {"name": "missing_p", "kind": "POSITIONAL_OR_KEYWORD", "default": null},',
                 '        {"name": "a", "kind": "KEYWORD_ONLY", "default": "1"},',
                 '        {"name": "b", "kind": "KEYWORD_ONLY", "default": "2"}',
+                "      ]},",
+                '      {"api_path": "flax.nnx.Linear", "name": "Linear", "params": [',
+                '        {"name": "in_features", "kind": "POSITIONAL_OR_KEYWORD", "default": null},',
+                '        {"name": "out_features", "kind": "POSITIONAL_OR_KEYWORD", "default": null},',
+                '        {"name": "use_bias", "kind": "KEYWORD_ONLY", "default": "True"}',
                 "      ]}",
                 "    ]",
                 "  }",
@@ -397,8 +413,8 @@ def test_check_compliance_script(tmp_path: Path) -> None:
         snapshot_path=bad_snap,
         registry=custom_registry,
     )
-    assert ok_cnt == 0
-    assert tot_cnt == 5
+    assert ok_cnt == 1
+    assert tot_cnt == 6
     assert len(snap_errs) >= 6
 
     missing_plan = tmp_path / "MISSING.md"
@@ -597,7 +613,7 @@ def test_version_packaging_and_ci_contracts() -> None:
     assert "[tool.hatch.version]" in pyproject_text
     assert 'path = "src/zero_flax/__init__.py"' in pyproject_text
     assert 'files = ["requirements.txt"]' in pyproject_text
-    assert 'dev = ["requirements-dev.txt"]' in pyproject_text
+    assert 'dev = ["requirements-test.txt", "requirements-dev.txt"]' in pyproject_text
     assert 'test = ["requirements-test.txt"]' in pyproject_text
 
     for req_name in ("requirements.txt", "requirements-dev.txt", "requirements-test.txt"):
@@ -605,12 +621,14 @@ def test_version_packaging_and_ci_contracts() -> None:
         assert req_path.is_file()
         assert len(check_deps.parse_manifest_distributions(req_path)) > 0
 
+    assert check_deps.check_no_duplicate_manifest_deps() == []
+
     runtime_req_text = Path("requirements.txt").read_text(encoding="utf-8")
     expected_zero_wheels: tuple[str, ...] = (
         "ml-switcheroo-types @ https://github.com/SamuelMarks/ml-switcheroo-types/releases/download/v0.0.2/ml_switcheroo_types-0.0.2-py3-none-any.whl",
         "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.12/ml_switcheroo_ir-0.0.12-py3-none-any.whl",
         "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.7/ml_switcheroo_compiler-0.0.7-py3-none-any.whl",
-        "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl",
+        "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.2/zero_jax-0.12.2-py3-none-any.whl",
         "zero-chex @ https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl",
         "zero-optax @ https://github.com/SamuelMarks/zero-optax/releases/download/v0.2.9/zero_optax-0.2.9-py3-none-any.whl",
         "zero-orbax @ https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.13/zero_orbax-0.12.13-py3-none-any.whl",
@@ -623,8 +641,12 @@ def test_version_packaging_and_ci_contracts() -> None:
         "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.11/"
         "ml_ecosystem_snapshots-0.0.11-py3-none-any.whl"
     )
-    assert expected_snapshot_wheel in Path("requirements-test.txt").read_text(encoding="utf-8")
-    assert expected_snapshot_wheel in Path("requirements-dev.txt").read_text(encoding="utf-8")
+    test_req_text = Path("requirements-test.txt").read_text(encoding="utf-8")
+    dev_req_text = Path("requirements-dev.txt").read_text(encoding="utf-8")
+    assert "-r requirements.txt" in test_req_text.splitlines()
+    assert "-r requirements-test.txt" in dev_req_text.splitlines()
+    assert expected_snapshot_wheel in test_req_text
+    assert expected_snapshot_wheel not in dev_req_text
 
     unused_zero_packages: frozenset[str] = frozenset(
         {
@@ -646,6 +668,8 @@ def test_version_packaging_and_ci_contracts() -> None:
     setup_script_text = Path("setup_dev_env.sh").read_text(encoding="utf-8")
     assert "../zero-" not in pyproject_text
     assert "../zero-" not in setup_script_text
+    assert ".whl" not in setup_script_text
+    assert 'requirements-dev.txt"' in setup_script_text
 
     workflows = sorted(p.name for p in Path(".github/workflows").glob("*.yml"))
     assert workflows == ["ci.yml"]

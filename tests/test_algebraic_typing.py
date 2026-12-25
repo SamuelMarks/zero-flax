@@ -789,6 +789,8 @@ def test_multi_zero_grain_chex_jax_optax_orbax_bridge(tmp_path: Path) -> None:
         adapter.to_feature_target_pair({"x": [1.0, 2.0]})
 
     model = nnx.Linear(2, 1, rngs=nnx.Rngs(0))
+    assert model.kernel.value.dtype == CompilerDType.float32
+    assert ensure_array([1.0, 2.0], dtype="float64").dtype == CompilerDType.float64
     opt = nnx.Optimizer(model, zero_optax.adam(1e-2))
 
     assert isinstance(execute_checked_grain_train_step(model, opt, []), Err)

@@ -3,6 +3,15 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 
+_find_uv() {
+  if [ -x "$HOME/.local/bin/uv" ]; then
+    printf '%s\n' "$HOME/.local/bin/uv"
+  elif command -v uv >/dev/null 2>&1; then
+    command -v uv
+  fi
+  return 0
+}
+
 _is_ready_venv() {
   local venv_dir="$1"
   [ -x "$venv_dir/bin/python3" ] || return 1
@@ -22,35 +31,48 @@ import zero_chex, zero_jax, zero_optax, zero_orbax
   return 0
 }
 
+_install_dev_requirements() {
+  local target_python="$1"
+  local quiet_flag="${2:-}"
+  local uv_bin
+  uv_bin="$(_find_uv)"
+
+  if [ -n "$uv_bin" ]; then
+    local override_file
+    override_file="$(mktemp)"
+    local rc=0
+    printf "griffe ; python_version < '0'\n" >"$override_file"
+    "$uv_bin" pip install --python "$target_python" ${quiet_flag:+"$quiet_flag"} \
+      --overrides "$override_file" \
+      -r "$REPO_ROOT/requirements-dev.txt" || rc=$?
+    rm -f "$override_file"
+    return "$rc"
+  else
+    "$target_python" -m pip install ${quiet_flag:+"$quiet_flag"} --upgrade pip
+    UV_DYNAMIC_VERSIONING_BYPASS="${UV_DYNAMIC_VERSIONING_BYPASS:-2.2.0}" \
+      PDM_BUILD_SCM_VERSION="${PDM_BUILD_SCM_VERSION:-2.2.0}" \
+      "$target_python" -m pip install ${quiet_flag:+"$quiet_flag"} --ignore-requires-python --no-deps \
+      "griffelib @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffelib" \
+      "griffecli @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffecli" \
+      "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest" || true
+    UV_DYNAMIC_VERSIONING_BYPASS="${UV_DYNAMIC_VERSIONING_BYPASS:-2.2.0}" \
+      PDM_BUILD_SCM_VERSION="${PDM_BUILD_SCM_VERSION:-2.2.0}" \
+      "$target_python" -m pip install ${quiet_flag:+"$quiet_flag"} --ignore-requires-python \
+      -r "$REPO_ROOT/requirements-dev.txt"
+  fi
+}
+
 _bootstrap_cache_venv() {
   local cache_venv="$1"
-  local uv_bin=""
-  if [ -x "$HOME/.local/bin/uv" ]; then
-    uv_bin="$HOME/.local/bin/uv"
-  elif command -v uv >/dev/null 2>&1; then
-    uv_bin="$(command -v uv)"
-  fi
+  local uv_bin
+  uv_bin="$(_find_uv)"
 
   if [ -n "$uv_bin" ]; then
     "$uv_bin" venv --seed --python 3.12 --clear "$cache_venv" >/dev/null
-    "$uv_bin" pip install --python "$cache_venv/bin/python" --quiet \
-      pytest pytest-cov mypy ruff interrogate pydantic numpy \
-      build hatchling hatch-requirements-txt editables \
-      "cdd @ https://github.com/offscale/cdd-python/releases/download/v0.0.99rc46/cdd-0.0.99rc46-py3-none-any.whl" \
-      "ml-switcheroo-types @ https://github.com/SamuelMarks/ml-switcheroo-types/releases/download/v0.0.2/ml_switcheroo_types-0.0.2-py3-none-any.whl" \
-      "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.12/ml_switcheroo_ir-0.0.12-py3-none-any.whl" \
-      "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.7/ml_switcheroo_compiler-0.0.7-py3-none-any.whl"
-    "$uv_bin" pip install --python "$cache_venv/bin/python" --quiet --no-deps \
-      "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.11/ml_ecosystem_snapshots-0.0.11-py3-none-any.whl"
-    "$uv_bin" pip install --python "$cache_venv/bin/python" --quiet --no-deps \
-      -r "$REPO_ROOT/requirements.txt"
   else
     python3 -m venv "$cache_venv"
-    "$cache_venv/bin/pip" install --quiet --upgrade pip
-    grep -v '^ml-ecosystem-snapshots' "$REPO_ROOT/requirements-dev.txt" | "$cache_venv/bin/pip" install --quiet -r /dev/stdin
-    grep '^ml-ecosystem-snapshots' "$REPO_ROOT/requirements-dev.txt" | "$cache_venv/bin/pip" install --quiet --no-deps -r /dev/stdin
-    "$cache_venv/bin/pip" install --quiet --no-deps -r "$REPO_ROOT/requirements.txt"
   fi
+  _install_dev_requirements "$cache_venv/bin/python" --quiet
 }
 
 if [ "${1:-}" = "--exec" ]; then
@@ -73,13 +95,15 @@ if [ "${1:-}" = "--exec" ]; then
 fi
 
 echo "Setting up local editable environment..."
-pip uninstall -y zero-grain ml-switcheroo >/dev/null 2>&1 || true
-grep -v '^ml-ecosystem-snapshots' "$REPO_ROOT/requirements-dev.txt" | pip install -r /dev/stdin
-pip install --ignore-requires-python --no-deps \
-  "griffelib @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffelib" \
-  "griffecli @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffecli" \
-  "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest" || true
-grep '^ml-ecosystem-snapshots' "$REPO_ROOT/requirements-dev.txt" | pip install --no-deps -r /dev/stdin
-pip install --no-deps -r "$REPO_ROOT/requirements.txt"
-pip install --no-deps -e "$REPO_ROOT"
+ACTIVE_PYTHON="$(command -v python3 || command -v python)"
+UV_BIN="$(_find_uv)"
+if [ -n "$UV_BIN" ]; then
+  "$UV_BIN" pip uninstall --python "$ACTIVE_PYTHON" zero-grain ml-switcheroo >/dev/null 2>&1 || true
+  _install_dev_requirements "$ACTIVE_PYTHON"
+  "$UV_BIN" pip install --python "$ACTIVE_PYTHON" --no-build-isolation --no-deps -e "$REPO_ROOT"
+else
+  "$ACTIVE_PYTHON" -m pip uninstall -y zero-grain ml-switcheroo >/dev/null 2>&1 || true
+  _install_dev_requirements "$ACTIVE_PYTHON"
+  "$ACTIVE_PYTHON" -m pip install --no-build-isolation --no-deps -e "$REPO_ROOT"
+fi
 echo "Done!"

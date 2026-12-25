@@ -1308,7 +1308,7 @@ class Scan(Module):
             empty_shape = list(ref_c.shape)
             empty_shape.insert(out_ax, 0)
             c_dt = sanitize_dtype_str(str(ref_c.dtype).lower())
-            empty_out: JaxArray = jnp.zeros(tuple(empty_shape), dtype=c_dt)
+            empty_out: JaxArray = ensure_array(jnp.zeros(tuple(empty_shape)), dtype=c_dt)
             if self.scan_output:
                 return carry, empty_out
             return carry

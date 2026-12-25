@@ -118,7 +118,7 @@ def make_attention_mask(
     insert_axis = max(0, mask.ndim - 2)
     for _ in range(1 + max(0, int(extra_batch_dims))):
         mask = ensure_array(jnp.expand_dims(mask, axis=insert_axis))
-    return ensure_array(mask.astype(dtype))
+    return ensure_array(mask, dtype=dtype)
 
 
 def make_causal_mask(
@@ -145,7 +145,7 @@ def make_causal_mask(
     batch_dims = arr.shape[:-1] if arr.ndim > 1 else ()
     row_idx = ensure_array(jnp.expand_dims(jnp.arange(seq_len, dtype="int32"), axis=1))
     col_idx = ensure_array(jnp.expand_dims(jnp.arange(seq_len, dtype="int32"), axis=0))
-    cur = ensure_array((col_idx <= row_idx).astype(dtype))
+    cur = ensure_array(col_idx <= row_idx, dtype=dtype)
     for _ in range(1 + max(0, int(extra_batch_dims))):
         cur = ensure_array(jnp.expand_dims(cur, axis=0))
     if batch_dims:
@@ -175,7 +175,7 @@ def combine_masks(
         acc = m_bool if acc is None else ensure_array(jnp.logical_and(acc, m_bool))
     if acc is None:
         return None
-    return ensure_array(acc.astype(dtype))
+    return ensure_array(acc, dtype=dtype)
 
 
 def _assert_axis_dim(tensor: JaxArray, axis: int, expected: int) -> None:

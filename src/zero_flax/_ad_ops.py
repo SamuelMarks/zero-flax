@@ -252,7 +252,7 @@ def _embed_lookup_ad(table: JaxArray, idx: JaxArray, dt_str: str) -> JaxArray:
     if idx.ndim == 1:
         vocab_row = ensure_array(jnp.expand_dims(jnp.arange(num_embeddings, dtype="int32"), axis=0))
         idx_col = ensure_array(jnp.expand_dims(idx, axis=-1))
-        one_hot = ensure_array((idx_col == vocab_row).astype(dt_str))
+        one_hot = ensure_array(idx_col == vocab_row, dtype=dt_str)
         out_2d: JaxArray = jnp.matmul(one_hot, table)
         return out_2d
     parts: list[JaxArray] = []
@@ -641,7 +641,7 @@ def _extract_2d_mask_slice(
     Returns:
         Float ``0.0``/``1.0`` ``JaxArray`` of shape ``(q_len, kv_len)``.
     """
-    cur = ensure_array(mask_arr.astype(dt_str))
+    cur = ensure_array(mask_arr, dtype=dt_str)
     if cur.ndim == 4:
         b_i = batch_idx if cur.shape[0] > 1 else 0
         h_i = head_idx if cur.shape[1] > 1 else 0
